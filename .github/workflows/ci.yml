@@ -20,8 +20,8 @@ jobs:
       # and git makes checkout clone instead of the flaky REST download.
       - name: Install toolchain and build dependencies
         run: dnf install -y nodejs git gcc gcc-c++ rust cargo rustfmt clippy gtk4-devel libadwaita-devel vte291-gtk4-devel tmux desktop-file-utils appstream /usr/bin/xvfb-run /usr/bin/xauth /usr/bin/dbus-run-session
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry

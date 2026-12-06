@@ -16,7 +16,7 @@ jobs:
     if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The tracked PKGBUILD is a reference copy; pkgver/sha256sums are
       # stamped here so a release never depends on a manual bump commit.
       - name: Stamp PKGBUILD with the released version
