@@ -182,14 +182,15 @@ pub fn list_sessions_argv() -> Vec<String> {
 
 /// argv to list every pane's working directory. Tab-separated because
 /// paths contain spaces; the activity flags disambiguate hand-made
-/// splits (see [`parse_pane_dirs`]).
+/// splits (see [`parse_pane_dirs`]). Falls back to `pane_start_path`
+/// when `pane_current_path` is unavailable (e.g. restricted `/proc`).
 #[must_use]
 pub fn list_pane_dirs_argv() -> Vec<String> {
     socket_argv(&[
         "list-panes",
         "-a",
         "-F",
-        "#{session_name}\t#{window_active}#{pane_active}\t#{pane_current_path}",
+        "#{session_name}\t#{window_active}#{pane_active}\t#{?pane_current_path,#{pane_current_path},#{pane_start_path}}",
     ])
 }
 
@@ -386,7 +387,7 @@ mod tests {
                 "list-panes",
                 "-a",
                 "-F",
-                "#{session_name}\t#{window_active}#{pane_active}\t#{pane_current_path}",
+                "#{session_name}\t#{window_active}#{pane_active}\t#{?pane_current_path,#{pane_current_path},#{pane_start_path}}",
             ]
         );
     }

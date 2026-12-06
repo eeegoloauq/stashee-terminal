@@ -78,11 +78,15 @@ fn a_session_lives_through_create_inspect_rename_and_kill() {
     // on busy CI runners. Poll briefly until the shell settles.
     let deadline = Instant::now() + Duration::from_secs(2);
     let reported = loop {
-        let dirs = tmux::parse_pane_dirs(&tmux.run(&tmux::list_pane_dirs_argv()));
+        let raw = tmux.run(&tmux::list_pane_dirs_argv());
+        let dirs = tmux::parse_pane_dirs(&raw);
         if let Some(path) = dirs.get(&session) {
             break path.clone();
         }
-        assert!(Instant::now() < deadline, "pane dir reported");
+        assert!(
+            Instant::now() < deadline,
+            "pane dir not reported; raw: {raw:?}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(
