@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use stashee_core::tmux;
 
@@ -72,8 +73,18 @@ fn a_session_lives_through_create_inspect_rename_and_kill() {
     ));
     assert_eq!(tmux.sessions(), std::slice::from_ref(&session));
 
-    let dirs = tmux::parse_pane_dirs(&tmux.run(&tmux::list_pane_dirs_argv()));
-    let reported = dirs.get(&session).expect("pane dir reported");
+    // Right after `new-session -d`, tmux reads `/proc/<pid>/cwd` while the
+    // wrapper shell is mid-`exec`, which can transiently report an empty path
+    // on busy CI runners. Poll briefly until the shell settles.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let reported = loop {
+        let dirs = tmux::parse_pane_dirs(&tmux.run(&tmux::list_pane_dirs_argv()));
+        if let Some(path) = dirs.get(&session) {
+            break path.clone();
+        }
+        assert!(Instant::now() < deadline, "pane dir reported");
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(
         reported.canonicalize().unwrap(),
         dir.path().canonicalize().unwrap()
