@@ -60,6 +60,12 @@ pub fn paste_dir() -> Result<PathBuf> {
     Ok(private_runtime_dir()?.join("paste"))
 }
 
+/// Where downloaded SSH media previews land before opening locally.
+/// Runtime dir: tmpfs, owner-only, vanishes on logout.
+pub fn preview_dir() -> Result<PathBuf> {
+    Ok(private_runtime_dir()?.join("preview"))
+}
+
 /// Unix socket where the running app receives OSC 52 copies from the
 /// pane-side proxies (clipboard.rs serves it, proxy.rs connects).
 pub fn clipboard_socket() -> PathBuf {

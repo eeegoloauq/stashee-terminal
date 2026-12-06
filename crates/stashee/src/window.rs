@@ -579,6 +579,7 @@ fn callbacks(ctx: &Rc<Ctx>) -> pane::Callbacks {
     let for_files = ctx.clone();
     let for_zoom = ctx.clone();
     let for_close = ctx.clone();
+    let for_media = ctx.clone();
     pane::Callbacks {
         on_exited: Rc::new(move |id| remove_pane(&for_exit, id)),
         on_focus: Rc::new(move |id| {
@@ -599,6 +600,7 @@ fn callbacks(ctx: &Rc<Ctx>) -> pane::Callbacks {
         on_file_drop: Rc::new(move |id, files| crate::dnd::files_dropped(&for_files, id, files)),
         on_zoom: Rc::new(move |id| toggle_zoom(&for_zoom, id)),
         on_close: Rc::new(move |id| request_close_pane(&for_close, id)),
+        on_open_media: Rc::new(move |id, path| crate::dnd::open_media(&for_media, id, &path)),
     }
 }
 
@@ -774,18 +776,26 @@ pub fn handle_pane_alert(alert: crate::notify::PaneAlert) {
     }
 
     if !window_active && let Some(app) = ctx.window.upgrade().and_then(|win| win.application()) {
-        let title = alert
-            .title
-            .as_deref()
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&workflow_name);
+        let title = alert.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(
+            if alert.kind == crate::notify::AlertKind::Prompt {
+                "Action required"
+            } else {
+                &workflow_name
+            },
+        );
         let notification = gio::Notification::new(title);
         let body = if !alert.body.is_empty() {
             alert.body.clone()
-        } else if alert.kind == crate::notify::AlertKind::Idle {
-            format!("Finished in {workflow_name}")
         } else {
-            format!("Activity in {workflow_name}")
+            match alert.kind {
+                crate::notify::AlertKind::Prompt => {
+                    format!("Waiting for your input in {workflow_name}")
+                }
+                crate::notify::AlertKind::Idle => format!("Finished in {workflow_name}"),
+                crate::notify::AlertKind::Bell | crate::notify::AlertKind::Notify => {
+                    format!("Activity in {workflow_name}")
+                }
+            }
         };
         notification.set_body(Some(&body));
         notification.set_default_action_and_target_value(

@@ -33,7 +33,8 @@ crates/
     state.rs        state.toml load/save, startup reconciliation
     config.rs       config.toml, defaults, the commented template
     osc52.rs        OSC 52 copy, OSC 9/99/777 notify, and BEL scanner (pure)
-    url.rs          multi-line URL unwrap on copy and URL punctuation trimming (pure)
+    prompt.rs       interactive confirmation/approval prompt detector (pure)
+    url.rs          multi-line URL unwrap, punctuation trim, media-path filter (pure)
   stashee-pty/      openpty, controlling tty, raw mode, SIGWINCH, malloc_trim
   stashee-voice/    dictation, no GTK
     lib.rs          pw-record capture, levels, the Backend trait

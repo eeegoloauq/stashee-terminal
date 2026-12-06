@@ -90,6 +90,104 @@ pub(crate) fn files_dropped(ctx: &Rc<Ctx>, id: &str, files: Vec<PathBuf>) {
     deliver(ctx, &terminal, host.as_deref(), files);
 }
 
+/// `Ctrl+Click` on a previewable media path (image/PDF). Local panes
+/// open the file directly; SSH panes scp it into the private runtime
+/// preview dir first, then open it with the desktop viewer.
+pub(crate) fn open_media(ctx: &Rc<Ctx>, id: &str, raw_path: &str) {
+    let Some((_, host)) = pane_connection(ctx, id) else {
+        return;
+    };
+    match host {
+        None => {
+            let local = expand_local_tilde(raw_path);
+            if !local.is_file() {
+                toast(ctx, &format!("File not found: {raw_path}"));
+                return;
+            }
+            launch_local_file(ctx, &local);
+        }
+        Some(host) => download_and_open(ctx, host, raw_path.to_owned()),
+    }
+}
+
+fn expand_local_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        glib::home_dir().join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn download_and_open(ctx: &Rc<Ctx>, host: String, remote: String) {
+    let preview_dir = match paths::preview_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            tracing::error!("preview dir failed: {err:#}");
+            toast(ctx, "Could not create preview directory");
+            return;
+        }
+    };
+    if let Err(err) = std::fs::create_dir_all(&preview_dir) {
+        tracing::error!("creating preview dir failed: {err}");
+        toast(ctx, "Could not create preview directory");
+        return;
+    }
+    let name = remote.rsplit('/').next().unwrap_or("preview").to_owned();
+    let local = preview_dir.join(format!(
+        "stashee-{}-{}",
+        unique_suffix(),
+        ssh::remote_file_name(&name)
+    ));
+    let notice = adw::Toast::builder()
+        .title(format!("Downloading {name}…"))
+        .timeout(0)
+        .build();
+    ctx.toasts.add_toast(notice.clone());
+
+    let argv = ssh::download_argv(&host, &remote, &local);
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let result = gtk::gio::spawn_blocking(move || {
+            let output = Command::new(&argv[0]).args(&argv[1..]).output();
+            match output {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+                Err(err) => Err(err.to_string()),
+            }
+        })
+        .await;
+        notice.dismiss();
+        match result {
+            Ok(Ok(())) => launch_local_file(&ctx, &local),
+            Ok(Err(err)) => {
+                tracing::warn!("scp download of {host}:{remote} failed: {err}");
+                let _ = std::fs::remove_file(&local);
+                toast(&ctx, &format!("Could not download {name} from {host}"));
+            }
+            Err(err) => {
+                tracing::warn!("download worker failed: {err:?}");
+                let _ = std::fs::remove_file(&local);
+                toast(&ctx, &format!("Could not download {name}"));
+            }
+        }
+    });
+}
+
+fn launch_local_file(ctx: &Rc<Ctx>, path: &std::path::Path) {
+    let file = gtk::gio::File::for_path(path);
+    let parent = ctx.window.upgrade().map(|w| w.upcast::<gtk::Window>());
+    let label = path.display().to_string();
+    gtk::FileLauncher::new(Some(&file)).launch(
+        parent.as_ref(),
+        gtk::gio::Cancellable::NONE,
+        move |result| {
+            if let Err(err) = result {
+                tracing::warn!("cannot open media {label}: {err}");
+            }
+        },
+    );
+}
+
 fn deliver(ctx: &Rc<Ctx>, terminal: &vte4::Terminal, host: Option<&str>, files: Vec<PathBuf>) {
     match host {
         None => feed_paths(

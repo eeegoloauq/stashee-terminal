@@ -91,11 +91,14 @@ pub struct Callbacks {
     pub on_zoom: Rc<dyn Fn(&str)>,
     /// Hover OSD close button clicked for this pane (routed through close_guard).
     pub on_close: Rc<dyn Fn(&str)>,
+    /// `Ctrl+Click` on a previewable media file path (image/PDF).
+    pub on_open_media: OnOpenMedia,
 }
 
 pub type OnDirChanged = Rc<dyn Fn(&str, PathBuf)>;
 pub type OnPaneDrop = Rc<dyn Fn(&str, &str)>;
 pub type OnFileDrop = Rc<dyn Fn(&str, Vec<PathBuf>)>;
+pub type OnOpenMedia = Rc<dyn Fn(&str, String)>;
 
 pub fn build(
     spec: &PaneSpec,
@@ -110,7 +113,7 @@ pub fn build(
         .vexpand(true)
         .build();
     style(&terminal, config);
-    install_links(&terminal);
+    install_links(&terminal, &spec.id, &callbacks.on_open_media);
 
     let focus = gtk::EventControllerFocus::new();
     let id = spec.id.clone();
@@ -574,22 +577,41 @@ fn style(terminal: &vte4::Terminal, config: &Config) {
     terminal.set_colors(Some(&color(FOREGROUND)), Some(&background), &palette);
 }
 
-/// Enable OSC 8 hyperlinks, regex URL detection, and Ctrl+Click to open
-/// links in the user's browser. Plain clicks stay with VTE and tmux.
-fn install_links(terminal: &vte4::Terminal) {
+/// Enable OSC 8 hyperlinks, regex URL + media-path detection, and
+/// Ctrl+Click to open links in the browser or previewable media files
+/// (images/PDFs) locally (downloading first over SSH via scp).
+fn install_links(terminal: &vte4::Terminal, pane_id: &str, on_open_media: &OnOpenMedia) {
     // PCRE2_MULTILINE (0x0000_0400) | PCRE2_UTF (0x0008_0000)
     const PCRE2_FLAGS: u32 = 0x0000_0400 | 0x0008_0000;
     const URL_REGEX: &str = r#"https?://[^\s<>"'`{}|\\^\x00-\x1f]+"#;
+    const MEDIA_REGEX: &str = r"(?i)(?:/|~/)[A-Za-z0-9._/@~+-]+\.(?:png|jpe?g|webp|gif|svg|pdf)";
 
     terminal.set_allow_hyperlink(true);
-    match vte4::Regex::for_match(URL_REGEX, PCRE2_FLAGS) {
+    let url_tag = match vte4::Regex::for_match(URL_REGEX, PCRE2_FLAGS) {
         Ok(regex) => {
             let tag = terminal.match_add_regex(&regex, 0);
             terminal.match_set_cursor_name(tag, "pointer");
+            Some(tag)
         }
-        Err(err) => tracing::warn!("URL regex compilation failed: {err}"),
-    }
+        Err(err) => {
+            tracing::warn!("URL regex compilation failed: {err}");
+            None
+        }
+    };
+    let media_tag = match vte4::Regex::for_match(MEDIA_REGEX, PCRE2_FLAGS) {
+        Ok(regex) => {
+            let tag = terminal.match_add_regex(&regex, 0);
+            terminal.match_set_cursor_name(tag, "pointer");
+            Some(tag)
+        }
+        Err(err) => {
+            tracing::warn!("media path regex compilation failed: {err}");
+            None
+        }
+    };
 
+    let pane_id = pane_id.to_owned();
+    let on_open_media = on_open_media.clone();
     let click = gtk::GestureClick::new();
     click.set_button(gtk::gdk::BUTTON_PRIMARY);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -606,29 +628,38 @@ fn install_links(terminal: &vte4::Terminal) {
         let Some(terminal) = gesture.widget().and_downcast::<vte4::Terminal>() else {
             return;
         };
-        let uri = terminal
-            .check_hyperlink_at(x, y)
-            .map(|s| s.to_string())
-            .or_else(|| {
-                let (matched, _) = terminal.check_match_at(x, y);
-                matched.map(|s| stashee_core::url::trim_trailing_punctuation(&s).to_owned())
-            });
-        let Some(uri) = uri else {
+        if let Some(uri) = terminal.check_hyperlink_at(x, y).map(|s| s.to_string()) {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            open_uri(&terminal, uri);
+            return;
+        }
+        let (matched, tag) = terminal.check_match_at(x, y);
+        let Some(matched) = matched else {
             return;
         };
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-        let parent = terminal.root().and_downcast::<gtk::Window>();
-        gtk::UriLauncher::new(&uri).launch(
-            parent.as_ref(),
-            gtk::gio::Cancellable::NONE,
-            move |result| {
-                if let Err(err) = result {
-                    tracing::warn!("cannot open link {uri}: {err}");
-                }
-            },
-        );
+        if url_tag == Some(tag) {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            let uri = stashee_core::url::trim_trailing_punctuation(&matched).to_owned();
+            open_uri(&terminal, uri);
+        } else if media_tag == Some(tag) && stashee_core::url::is_previewable_media(&matched) {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            on_open_media(&pane_id, matched.to_string());
+        }
     });
     terminal.add_controller(click);
+}
+
+fn open_uri(terminal: &vte4::Terminal, uri: String) {
+    let parent = terminal.root().and_downcast::<gtk::Window>();
+    gtk::UriLauncher::new(&uri).launch(
+        parent.as_ref(),
+        gtk::gio::Cancellable::NONE,
+        move |result| {
+            if let Err(err) = result {
+                tracing::warn!("cannot open link {uri}: {err}");
+            }
+        },
+    );
 }
 
 fn color(hex: &str) -> gtk::gdk::RGBA {

@@ -1,4 +1,5 @@
-//! URL helpers for terminal clicks and multi-line copy normalization.
+//! URL and media-path helpers for terminal clicks and multi-line copy
+//! normalization.
 //!
 //! Agentic CLIs and TUIs often hard-wrap long URLs across multiple lines
 //! with left padding (e.g. two leading spaces on each continuation line).
@@ -74,6 +75,27 @@ pub fn trim_trailing_punctuation(mut url: &str) -> &str {
         }
     }
     url
+}
+
+/// True when `path` is a safe read-only previewable media file (image
+/// or PDF) eligible for `Ctrl+Click` open/download. Rejects executables,
+/// archives, scripts, control characters, and `..` traversal.
+#[must_use]
+pub fn is_previewable_media(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty()
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return false;
+    }
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "pdf"
+    )
 }
 
 fn strip_http_scheme(s: &str) -> Option<&str> {
@@ -163,5 +185,16 @@ mod tests {
             trim_trailing_punctuation("https://example.com/a?b=1,"),
             "https://example.com/a?b=1"
         );
+    }
+
+    #[test]
+    fn previewable_media_allows_only_images_and_pdfs() {
+        assert!(is_previewable_media("/tmp/shot.png"));
+        assert!(is_previewable_media("~/Pictures/diagram.JPG"));
+        assert!(is_previewable_media("/opt/report.pdf"));
+        assert!(!is_previewable_media("/tmp/archive.zip"));
+        assert!(!is_previewable_media("/tmp/install.sh"));
+        assert!(!is_previewable_media("/tmp/app.rpm"));
+        assert!(!is_previewable_media("/tmp/../secret.png"));
     }
 }

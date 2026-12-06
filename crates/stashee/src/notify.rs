@@ -28,6 +28,8 @@ pub enum AlertKind {
     Bell,
     /// Sustained output settled into silence (e.g. agent finished printing).
     Idle,
+    /// Interactive confirmation, password, or agent approval prompt.
+    Prompt,
 }
 
 /// A notification, bell, or idle-settled alert emitted by a pane.
@@ -110,6 +112,7 @@ fn parse_frame(bytes: &[u8]) -> Option<PaneAlert> {
         "bell" => AlertKind::Bell,
         "notify" => AlertKind::Notify,
         "idle" => AlertKind::Idle,
+        "prompt" => AlertKind::Prompt,
         _ => return None,
     };
     let title = parts.next().unwrap_or("").trim();
@@ -151,6 +154,15 @@ mod tests {
             Some(PaneAlert {
                 pane_id: "ab12".to_owned(),
                 kind: AlertKind::Idle,
+                title: None,
+                body: String::new(),
+            })
+        );
+        assert_eq!(
+            parse_frame(b"ab12\0prompt\0\0"),
+            Some(PaneAlert {
+                pane_id: "ab12".to_owned(),
+                kind: AlertKind::Prompt,
                 title: None,
                 body: String::new(),
             })

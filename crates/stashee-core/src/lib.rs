@@ -10,6 +10,7 @@ pub mod config;
 pub mod layout;
 pub mod model;
 pub mod osc52;
+pub mod prompt;
 pub mod ssh;
 pub mod state;
 pub mod tmux;

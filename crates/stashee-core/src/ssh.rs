@@ -205,6 +205,18 @@ pub fn upload_argv(host: &str, local: &std::path::Path, remote: &str) -> Vec<Str
     argv
 }
 
+/// argv to copy a remote file from `host` to a local preview path,
+/// used when the user `Ctrl+Click`s a previewable media path in an SSH pane.
+#[must_use]
+pub fn download_argv(host: &str, remote: &str, local: &std::path::Path) -> Vec<String> {
+    let mut argv = vec!["scp".to_owned(), "-q".to_owned()];
+    argv.extend(ONESHOT_OPTS.iter().map(|&opt| opt.to_owned()));
+    argv.push("--".to_owned());
+    argv.push(format!("{host}:{remote}"));
+    argv.push(local.display().to_string());
+    argv
+}
+
 /// A remote filename for an upload: ASCII alphanumerics and `.-_`
 /// survive, everything else (spaces, quotes, non-ASCII) becomes `_`.
 /// The typed remote path must never need quoting at whatever prompt
@@ -533,6 +545,25 @@ mod tests {
                 "kill-session",
                 "-t",
                 "stashee-srv-abc123",
+            ]
+        );
+    }
+
+    #[test]
+    fn download_argv_matches_spec() {
+        let argv = download_argv("dev", "/tmp/shot.png", std::path::Path::new("/run/a.png"));
+        assert_eq!(
+            argv,
+            [
+                "scp",
+                "-q",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "--",
+                "dev:/tmp/shot.png",
+                "/run/a.png",
             ]
         );
     }

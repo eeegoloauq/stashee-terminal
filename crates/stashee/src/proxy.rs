@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use stashee_core::osc52::{self, Event};
+use stashee_core::prompt;
 
 /// Sustained output thresholds for "finished printing" detection:
 /// a pane must produce at least this many bytes over at least this
@@ -23,10 +24,14 @@ const MIN_BURST_DURATION: Duration = Duration::from_secs(2);
 const MIN_BURST_BYTES: usize = 256;
 const INPUT_GRACE: Duration = Duration::from_millis(1500);
 const IDLE_SETTLE: Duration = Duration::from_secs(3);
+/// Interactive prompts (`[y/N]`, password, agent approval) notify
+/// faster without waiting for a 2 s sustained burst.
+const PROMPT_SETTLE: Duration = Duration::from_millis(1500);
+const TAIL_CAP: usize = 512;
 
 enum WatchSignal {
     Input,
-    Output(usize),
+    Output(Vec<u8>),
     ExplicitAlert,
 }
 
@@ -156,7 +161,13 @@ pub fn run(cmd: &[OsString]) -> i32 {
                 {
                     break;
                 }
-                let _ = watch_tx.send(WatchSignal::Output(n));
+                let slice = &buf[..n];
+                let tail_chunk = if slice.len() > TAIL_CAP {
+                    slice[slice.len() - TAIL_CAP..].to_vec()
+                } else {
+                    slice.to_vec()
+                };
+                let _ = watch_tx.send(WatchSignal::Output(tail_chunk));
                 for event in scanner.feed_events(&buf[..n]) {
                     match event {
                         Event::Copy(text) => copy_to_clipboard(text),
@@ -203,38 +214,51 @@ fn copy_to_clipboard(text: Vec<u8>) {
     });
 }
 
-/// Event-driven watcher that detects when sustained pane output
-/// (e.g. an AI agent streaming a response or a build running) settles
-/// into 3 s of silence. Sleeps with zero wakeups when the pane is idle.
+/// Event-driven watcher that detects both interactive prompts
+/// (`[y/N]`, `Password:`, agent tool approvals → 1.5 s settle) and
+/// sustained pane output settling into 3 s of silence. Sleeps with
+/// zero wakeups when the pane is idle.
 fn spawn_idle_watcher(pane_id: String, rx: mpsc::Receiver<WatchSignal>) {
     std::thread::spawn(move || {
         let mut last_input: Option<Instant> = None;
         let mut burst_start: Option<Instant> = None;
         let mut burst_bytes: usize = 0;
-        let mut armed = false;
+        let mut tail: Vec<u8> = Vec::with_capacity(TAIL_CAP);
+        let mut armed_idle = false;
+        let mut armed_prompt = false;
         let mut explicit_sent = false;
 
         loop {
-            let signal = if armed {
-                match rx.recv_timeout(IDLE_SETTLE) {
+            let timeout = if armed_prompt {
+                Some(PROMPT_SETTLE)
+            } else if armed_idle {
+                Some(IDLE_SETTLE)
+            } else {
+                None
+            };
+
+            let signal = match timeout {
+                Some(dur) => match rx.recv_timeout(dur) {
                     Ok(sig) => sig,
                     Err(RecvTimeoutError::Timeout) => {
                         if !explicit_sent {
-                            send_alert(pane_id.clone(), "idle", String::new(), String::new());
+                            let kind = if armed_prompt { "prompt" } else { "idle" };
+                            send_alert(pane_id.clone(), kind, String::new(), String::new());
                         }
                         burst_start = None;
                         burst_bytes = 0;
-                        armed = false;
+                        tail.clear();
+                        armed_idle = false;
+                        armed_prompt = false;
                         explicit_sent = false;
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match rx.recv() {
+                },
+                None => match rx.recv() {
                     Ok(sig) => sig,
                     Err(_) => break,
-                }
+                },
             };
 
             let now = Instant::now();
@@ -243,24 +267,32 @@ fn spawn_idle_watcher(pane_id: String, rx: mpsc::Receiver<WatchSignal>) {
                     last_input = Some(now);
                     burst_start = None;
                     burst_bytes = 0;
-                    armed = false;
+                    tail.clear();
+                    armed_idle = false;
+                    armed_prompt = false;
                     explicit_sent = false;
                 }
                 WatchSignal::ExplicitAlert => {
                     explicit_sent = true;
                 }
-                WatchSignal::Output(n) => {
+                WatchSignal::Output(chunk) => {
                     // Ignore echo/redraws immediately following user typing.
                     if last_input.is_some_and(|t| now.duration_since(t) < INPUT_GRACE) {
                         continue;
                     }
                     let start = *burst_start.get_or_insert(now);
-                    burst_bytes = burst_bytes.saturating_add(n);
-                    if !armed
+                    burst_bytes = burst_bytes.saturating_add(chunk.len());
+                    tail.extend_from_slice(&chunk);
+                    if tail.len() > TAIL_CAP {
+                        let excess = tail.len() - TAIL_CAP;
+                        tail.drain(..excess);
+                    }
+                    armed_prompt = prompt::looks_like_prompt(&tail);
+                    if !armed_idle
                         && burst_bytes >= MIN_BURST_BYTES
                         && now.duration_since(start) >= MIN_BURST_DURATION
                     {
-                        armed = true;
+                        armed_idle = true;
                     }
                 }
             }
