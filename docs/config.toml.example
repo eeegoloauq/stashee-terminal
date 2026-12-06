@@ -19,6 +19,14 @@
 ## Ask for confirmation before deleting a workflow.
 # confirm_workflow_delete = true
 
+## Desktop notifications and sidebar badges when an unfocused pane
+## emits a notification (OSC 9 / 99 / 777 — e.g. an AI agent finishing).
+# notifications = true
+
+## Also treat a standalone terminal bell (BEL) in an unfocused pane as
+## a notification. Ignored when notifications = false.
+# bell_notifications = true
+
 [keys]
 ## GTK accelerator syntax: modifiers in angle brackets, then the key —
 ## "<Ctrl><Shift>t", "<Alt>Left", "F11". Set a binding to "" to
@@ -26,6 +34,8 @@
 # new_pane = "<Ctrl>t"
 # new_ssh_pane = "<Ctrl><Shift>t"
 # close_pane = "<Ctrl><Shift>w"
+# zoom_pane = "<Ctrl><Shift>z"
+# search = "<Ctrl><Shift>f"
 # focus_left = "<Alt>Left"
 # focus_right = "<Alt>Right"
 # focus_up = "<Alt>Up"

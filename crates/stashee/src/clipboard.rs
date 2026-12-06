@@ -91,7 +91,8 @@ fn receive(stream: UnixStream) {
         return; // an empty copy must not clobber the clipboard
     }
     // GDK objects live on the main thread; only the text crosses over.
-    let text = String::from_utf8_lossy(&payload).into_owned();
+    let raw = String::from_utf8_lossy(&payload);
+    let text = stashee_core::url::unwrap_copied_url(&raw).unwrap_or_else(|| raw.into_owned());
     glib::MainContext::default().invoke(move || match gtk::gdk::Display::default() {
         Some(display) => display.clipboard().set_text(&text),
         None => tracing::warn!("no display; dropping an OSC 52 copy"),

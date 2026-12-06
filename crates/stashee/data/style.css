@@ -31,6 +31,14 @@ window.stashee .sidebar-panel list {
   padding: 0 4px;
 }
 
+/* Unread notification dot on an inactive workflow row. */
+.attention-dot {
+  background-color: #62a0ea;
+  border-radius: 999px;
+  min-width: 7px;
+  min-height: 7px;
+}
+
 .pane {
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 12px;
@@ -42,27 +50,60 @@ window.stashee .sidebar-panel list {
   border-color: rgba(120, 170, 255, 0.4);
 }
 
-/* Hover-revealed drag handle: an OSD chip overlaid on the pane's
- * top-right corner (top-left is where the prompt lives). Zero layout
- * impact — it floats above the terminal and only shows while the
- * pointer is over the pane (.pane-hover, toggled in pane.rs). */
-.drag-handle {
+/* Hover-revealed OSD pill overlaid on the pane's top-right corner
+ * (drag handle, zoom toggle, close). Zero layout impact — floats above
+ * the terminal and only shows while the pointer is over the pane. */
+.pane-controls {
   opacity: 0;
   transition: opacity 150ms ease-out;
-  background-color: rgba(16, 18, 26, 0.75);
+  background-color: rgba(16, 18, 26, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 8px;
-  padding: 3px 10px;
+  padding: 2px 4px;
   color: rgba(255, 255, 255, 0.65);
 }
 
-.pane-hover .drag-handle {
+.pane-hover .pane-controls {
   opacity: 1;
 }
 
-.drag-handle:hover {
-  background-color: rgba(40, 46, 62, 0.9);
-  color: rgba(255, 255, 255, 0.9);
+.pane-searching .pane-controls {
+  opacity: 0;
+}
+
+/* Floating search bar (search.rs), same glass family as .pane-controls. */
+.search-bar {
+  background-color: rgba(16, 18, 26, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 4px 6px;
+}
+
+.search-entry {
+  min-height: 26px;
+  background-color: rgba(255, 255, 255, 0.06);
+  border-radius: 6px;
+}
+
+.pane-control-handle {
+  padding: 2px 6px;
+}
+
+.pane-control-handle:hover {
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.pane-control-btn {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 2px;
+  border-radius: 6px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.pane-control-btn:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.95);
 }
 
 /* Voice recording pill (voice.rs): an OSD chip floating at the bottom
@@ -107,7 +148,8 @@ window.stashee.reduced-transparency .pane {
   border-color: rgba(255, 255, 255, 0.25);
 }
 
-window.stashee.reduced-transparency .drag-handle {
+window.stashee.reduced-transparency .pane-controls,
+window.stashee.reduced-transparency .search-bar {
   background-color: rgb(30, 32, 40);
   color: rgb(255, 255, 255);
 }

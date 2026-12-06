@@ -4,6 +4,7 @@
 //! carrying the workflow name.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -99,8 +100,8 @@ impl Sidebar {
     }
 
     /// Rebuild the list to mirror `workflows`; `active` drives the
-    /// selected row.
-    pub fn refresh(&self, workflows: &[Workflow], active: &str) {
+    /// selected row and `attention` marks workflows with unread alerts.
+    pub fn refresh(&self, workflows: &[Workflow], active: &str, attention: &HashSet<String>) {
         self.list.remove_all();
         for (index, workflow) in workflows.iter().enumerate() {
             let label = gtk::Label::new(Some(&workflow.name));
@@ -109,6 +110,16 @@ impl Sidebar {
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             content.append(&label);
+            if attention
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&workflow.name))
+            {
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.add_css_class("attention-dot");
+                dot.set_valign(gtk::Align::Center);
+                dot.set_tooltip_text(Some("New activity"));
+                content.append(&dot);
+            }
             // Only a workflow whose shells die with the app is marked;
             // stashing is the default and needs no badge.
             if !workflow.stash {

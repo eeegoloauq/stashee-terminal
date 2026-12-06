@@ -14,23 +14,54 @@
 /// Public so the app-side clipboard receiver caps reads identically.
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 
+/// Cap on notification text (OSC 9 / 99 / 777) so a malformed sequence
+/// cannot consume unbounded memory.
+pub const MAX_NOTIFY: usize = 16 * 1024;
+
 /// OSC parameter numbers are short; anything longer is not for us.
 const MAX_PARAM: usize = 8;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
 
+/// Events lifted out of a pane's output byte stream by [`Scanner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Decoded OSC 52 clipboard write.
+    Copy(Vec<u8>),
+    /// Desktop notification from OSC 9, OSC 99, or OSC 777.
+    Notify { title: Option<String>, body: String },
+    /// Standalone terminal bell (`BEL` outside any OSC sequence).
+    Bell,
+}
+
+#[derive(Clone, Copy)]
+enum NotifyKind {
+    /// `OSC 9 ; <body>` (iTerm2 / Ghostty / agent CLIs).
+    Osc9,
+    /// `OSC 99 ; <meta> ; <payload>` (Kitty desktop notifications).
+    Osc99,
+    /// `OSC 777 ; notify ; <title> ; <body>` (rxvt / VTE).
+    Osc777,
+}
+
 enum State {
-    /// Ordinary output; looking for `ESC`.
+    /// Ordinary output; looking for `ESC` or standalone `BEL`.
     Ground,
     /// After `ESC`; `]` opens an OSC.
     Escape,
-    /// Collecting the OSC parameter up to `;` — only `52` matters.
+    /// Collecting the OSC parameter up to `;`.
     Param(Vec<u8>),
-    /// Skipping the target list (`c`, `p`, …) up to `;`.
+    /// OSC 52: skipping the target list (`c`, `p`, …) up to `;`.
     Targets,
-    /// Collecting the base64 payload up to `BEL` or `ESC \`.
+    /// OSC 52: collecting the base64 payload up to `BEL` or `ESC \`.
     Payload { data: Vec<u8>, esc: bool },
+    /// OSC 9 / 99 / 777: collecting the notification payload up to `BEL` or `ESC \`.
+    Notify {
+        kind: NotifyKind,
+        data: Vec<u8>,
+        esc: bool,
+    },
     /// An OSC we do not care about; waiting for its terminator.
     Skip { esc: bool },
 }
@@ -53,11 +84,28 @@ impl Scanner {
     /// text of every complete OSC 52 copy it contained. Queries (`?`),
     /// empty payloads, and invalid base64 yield nothing.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
-        let mut copies = Vec::new();
+        self.feed_events(chunk)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Copy(text) => Some(text),
+                Event::Notify { .. } | Event::Bell => None,
+            })
+            .collect()
+    }
+
+    /// Feed the next chunk of terminal output; returns every complete
+    /// OSC 52 copy, desktop notification (OSC 9 / 99 / 777), and
+    /// standalone BEL it contained.
+    pub fn feed_events(&mut self, chunk: &[u8]) -> Vec<Event> {
+        let mut events = Vec::new();
         for &byte in chunk {
             self.state = match std::mem::replace(&mut self.state, State::Ground) {
                 State::Ground => match byte {
                     ESC => State::Escape,
+                    BEL => {
+                        events.push(Event::Bell);
+                        State::Ground
+                    }
                     _ => State::Ground,
                 },
                 State::Escape => match byte {
@@ -67,6 +115,21 @@ impl Scanner {
                 },
                 State::Param(mut param) => match byte {
                     b';' if param == b"52" => State::Targets,
+                    b';' if param == b"9" => State::Notify {
+                        kind: NotifyKind::Osc9,
+                        data: Vec::new(),
+                        esc: false,
+                    },
+                    b';' if param == b"99" => State::Notify {
+                        kind: NotifyKind::Osc99,
+                        data: Vec::new(),
+                        esc: false,
+                    },
+                    b';' if param == b"777" => State::Notify {
+                        kind: NotifyKind::Osc777,
+                        data: Vec::new(),
+                        esc: false,
+                    },
                     b';' => State::Skip { esc: false },
                     BEL => State::Ground,
                     ESC => State::Skip { esc: true },
@@ -88,7 +151,7 @@ impl Scanner {
                 State::Payload { mut data, esc } => match (esc, byte) {
                     (true, b'\\') => {
                         if let Some(text) = complete(&data) {
-                            copies.push(text);
+                            events.push(Event::Copy(text));
                         }
                         State::Ground
                     }
@@ -96,7 +159,7 @@ impl Scanner {
                     (true, _) => State::Ground,
                     (false, BEL) => {
                         if let Some(text) = complete(&data) {
-                            copies.push(text);
+                            events.push(Event::Copy(text));
                         }
                         State::Ground
                     }
@@ -105,6 +168,39 @@ impl Scanner {
                     (false, _) => {
                         data.push(byte);
                         State::Payload { data, esc: false }
+                    }
+                },
+                State::Notify {
+                    kind,
+                    mut data,
+                    esc,
+                } => match (esc, byte) {
+                    (true, b'\\') => {
+                        if let Some(event) = complete_notify(kind, &data) {
+                            events.push(event);
+                        }
+                        State::Ground
+                    }
+                    (true, _) => State::Ground,
+                    (false, BEL) => {
+                        if let Some(event) = complete_notify(kind, &data) {
+                            events.push(event);
+                        }
+                        State::Ground
+                    }
+                    (false, ESC) => State::Notify {
+                        kind,
+                        data,
+                        esc: true,
+                    },
+                    (false, _) if data.len() >= MAX_NOTIFY => State::Skip { esc: false },
+                    (false, _) => {
+                        data.push(byte);
+                        State::Notify {
+                            kind,
+                            data,
+                            esc: false,
+                        }
                     }
                 },
                 State::Skip { esc } => match (esc, byte) {
@@ -116,7 +212,51 @@ impl Scanner {
                 },
             };
         }
-        copies
+        events
+    }
+}
+
+fn complete_notify(kind: NotifyKind, payload: &[u8]) -> Option<Event> {
+    let text = std::str::from_utf8(payload).ok()?;
+    match kind {
+        NotifyKind::Osc9 => {
+            // Ignore ConEmu/Windows Terminal progress sequences (`9;4;...`).
+            if text.starts_with("4;") {
+                return None;
+            }
+            let body = text.trim();
+            (!body.is_empty()).then(|| Event::Notify {
+                title: None,
+                body: body.to_owned(),
+            })
+        }
+        NotifyKind::Osc99 => {
+            // Kitty protocol: `99;<meta>;<payload>`. Skip non-display
+            // metadata chunks (`d=0`) and capability queries (`p=alive`).
+            let (meta, body) = text.split_once(';')?;
+            if meta.split(':').any(|kv| kv == "d=0" || kv == "p=alive") {
+                return None;
+            }
+            let body = body.trim();
+            (!body.is_empty()).then(|| Event::Notify {
+                title: None,
+                body: body.to_owned(),
+            })
+        }
+        NotifyKind::Osc777 => {
+            // rxvt / VTE: `777;notify;<title>;<body>`.
+            let rest = text.strip_prefix("notify;")?;
+            let (title, body) = rest.split_once(';')?;
+            let title = title.trim();
+            let body = body.trim();
+            if title.is_empty() && body.is_empty() {
+                return None;
+            }
+            Some(Event::Notify {
+                title: (!title.is_empty()).then(|| title.to_owned()),
+                body: body.to_owned(),
+            })
+        }
     }
 }
 
@@ -270,5 +410,63 @@ mod tests {
         assert_eq!(decode_base64(b"YWJj"), Some(b"abc".to_vec()));
         assert_eq!(decode_base64(b""), Some(Vec::new()));
         assert_eq!(decode_base64(b"===="), None);
+    }
+
+    #[test]
+    fn osc9_notifications_are_parsed_and_progress_ignored() {
+        let mut scanner = Scanner::default();
+        assert_eq!(
+            scanner.feed_events(b"\x1b]9;Agent finished\x07"),
+            [Event::Notify {
+                title: None,
+                body: "Agent finished".to_owned(),
+            }]
+        );
+        // ConEmu progress sequence `9;4;...` must not become a notification
+        assert!(scanner.feed_events(b"\x1b]9;4;1;50\x07").is_empty());
+        assert!(scanner.feed_events(b"\x1b]9;   \x1b\\").is_empty());
+    }
+
+    #[test]
+    fn osc99_notifications_respect_done_and_queries() {
+        let mut scanner = Scanner::default();
+        assert_eq!(
+            scanner.feed_events(b"\x1b]99;;Build complete\x1b\\"),
+            [Event::Notify {
+                title: None,
+                body: "Build complete".to_owned(),
+            }]
+        );
+        assert!(
+            scanner
+                .feed_events(b"\x1b]99;i=1:d=0;partial\x1b\\")
+                .is_empty()
+        );
+        assert!(scanner.feed_events(b"\x1b]99;p=alive;\x1b\\").is_empty());
+    }
+
+    #[test]
+    fn osc777_notify_splits_title_and_body() {
+        let mut scanner = Scanner::default();
+        assert_eq!(
+            scanner.feed_events(b"\x1b]777;notify;Claude;Ready for review\x07"),
+            [Event::Notify {
+                title: Some("Claude".to_owned()),
+                body: "Ready for review".to_owned(),
+            }]
+        );
+        assert!(
+            scanner
+                .feed_events(b"\x1b]777;other;foo;bar\x07")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn standalone_bel_emits_bell_but_osc_terminator_does_not() {
+        let mut scanner = Scanner::default();
+        assert_eq!(scanner.feed_events(b"done\x07"), [Event::Bell]);
+        // BEL terminating an OSC 0 title must not fire Event::Bell
+        assert!(scanner.feed_events(b"\x1b]0;my title\x07").is_empty());
     }
 }

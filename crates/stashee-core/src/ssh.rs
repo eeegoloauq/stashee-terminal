@@ -92,6 +92,12 @@ pub fn attach_remote_argv(
         session.to_owned(),
         "mouse".to_owned(),
         "on".to_owned(),
+        "\\;".to_owned(),
+        "set-option".to_owned(),
+        "-t".to_owned(),
+        session.to_owned(),
+        "status".to_owned(),
+        "off".to_owned(),
     ]);
     argv
 }
@@ -331,6 +337,12 @@ mod tests {
                 "stashee-srv-abc123",
                 "mouse",
                 "on",
+                "\\;",
+                "set-option",
+                "-t",
+                "stashee-srv-abc123",
+                "status",
+                "off",
             ]
         );
     }
@@ -346,7 +358,7 @@ mod tests {
         let tail: Vec<&str> = argv
             .iter()
             .rev()
-            .take(10)
+            .take(16)
             .rev()
             .map(String::as_str)
             .collect();
@@ -363,12 +375,18 @@ mod tests {
                 "stashee-myproj-abc123",
                 "mouse",
                 "on",
+                "\\;",
+                "set-option",
+                "-t",
+                "stashee-myproj-abc123",
+                "status",
+                "off",
             ]
         );
     }
 
     #[test]
-    fn remote_mouse_setting_is_session_scoped() {
+    fn remote_session_options_are_session_scoped() {
         let argv = attach_remote_argv("dev", "stashee-work-abc123", None, None);
         assert!(argv.windows(6).any(|args| {
             args == [
@@ -378,6 +396,16 @@ mod tests {
                 "stashee-work-abc123",
                 "mouse",
                 "on",
+            ]
+        }));
+        assert!(argv.windows(6).any(|args| {
+            args == [
+                "\\;",
+                "set-option",
+                "-t",
+                "stashee-work-abc123",
+                "status",
+                "off",
             ]
         }));
         assert!(!argv.iter().any(|arg| arg == "-g"));

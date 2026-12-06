@@ -6,9 +6,11 @@ mod close_guard;
 mod dnd;
 mod grid;
 mod keys;
+mod notify;
 mod pane;
 mod paths;
 mod proxy;
+mod search;
 mod settings;
 mod shortcuts;
 mod sidebar;
@@ -73,12 +75,24 @@ fn main() -> glib::ExitCode {
         .build();
     // Startup runs only in the primary instance — exactly one
     // clipboard listener, like the window itself.
-    app.connect_startup(|_| {
+    app.connect_startup(|app| {
         // The glass tokens and the terminal palette are dark-only: under
         // a light system scheme libadwaita would draw dark text on them.
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         load_css();
         clipboard::serve();
+        notify::serve();
+
+        // Clicking a desktop notification raises the window and jumps
+        // straight to the pane that emitted it.
+        let focus_pane = gio::SimpleAction::new("focus-pane", Some(glib::VariantTy::STRING));
+        let for_focus = app.clone();
+        focus_pane.connect_activate(move |_, param| {
+            if let Some(pane_id) = param.and_then(|v| v.str()) {
+                window::focus_pane_by_id(&for_focus, pane_id);
+            }
+        });
+        app.add_action(&focus_pane);
     });
     app.connect_activate(window::present);
     // A second invocation's argv arrives here in the primary instance

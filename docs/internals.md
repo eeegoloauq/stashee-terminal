@@ -32,7 +32,8 @@ crates/
     ssh.rs          ssh/scp argv, remote tmux, exit-status meanings
     state.rs        state.toml load/save, startup reconciliation
     config.rs       config.toml, defaults, the commented template
-    osc52.rs        OSC 52 copy extraction from a byte stream (pure)
+    osc52.rs        OSC 52 copy, OSC 9/99/777 notify, and BEL scanner (pure)
+    url.rs          multi-line URL unwrap on copy and URL punctuation trimming (pure)
   stashee-pty/      openpty, controlling tty, raw mode, SIGWINCH, malloc_trim
   stashee-voice/    dictation, no GTK
     lib.rs          pw-record capture, levels, the Backend trait
@@ -50,7 +51,9 @@ crates/
     window/sessions.rs   sessions follow names: all-or-nothing local
                          renames, then remote ones
     close_guard.rs  is the pane busy? (tmux, ssh, /proc)
-    pane.rs         Pane widget: VTE terminal, spawn, SSH reconnect
+    pane.rs         Pane widget: VTE terminal, spawn, SSH reconnect, links,
+                    hover controls
+    search.rs       in-pane search bar overlay (Ctrl+Shift+F)
     grid.rs         TilingGrid: animated tiling
     sidebar.rs      workflow list, Alt+N slots, context menu
     keys.rs         [keys] bindings → the window's key controller
@@ -59,6 +62,8 @@ crates/
     proxy.rs        --osc52-proxy: pty relay wrapping every pane
     clipboard.rs    socket receiving the proxy's OSC 52 copies (0700 dir,
                     0600 socket, peer uid checked)
+    notify.rs       socket receiving the proxy's OSC 9/99/777 notifications
+                    and BEL alerts (0700 dir, 0600 socket, peer uid checked)
     dnd.rs          file drops and image pastes become typed paths (scp first
                     on SSH panes)
     voice.rs        record toggle, the waveform pill, model download consent
@@ -114,9 +119,10 @@ bytes untouched and sends copies to the app over a unix socket).
 - Local: `tmux -L stashee -f {tmux.conf} start-server ; set -s set-clipboard
   on ; new-session -A -s {name} -c {dir}`.
 - SSH: `ssh -t {host} -- tmux … new-session -A -s {name} \; set-option -t
-  {name} mouse on`. Exit 127 (no remote tmux) falls back to plain `ssh` with a
-  banner. Exit 255 or a signal is a lost connection: the pane stays and
-  reattaches with backoff (1 s doubling to 16 s).
+  {name} mouse on \; set-option -t {name} status off`. Exit 127 (no remote
+  tmux) falls back to plain `ssh` with a banner. Exit 255 or a signal is a
+  lost connection: the pane stays and reattaches with backoff (1 s doubling
+  to 16 s).
 - Plain (stashing off): the user's `$SHELL`.
 
 A pane's mode is never persisted: it is decided at build time (the workflow

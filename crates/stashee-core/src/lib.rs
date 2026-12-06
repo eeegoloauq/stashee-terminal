@@ -13,3 +13,4 @@ pub mod osc52;
 pub mod ssh;
 pub mod state;
 pub mod tmux;
+pub mod url;
