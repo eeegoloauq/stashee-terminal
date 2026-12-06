@@ -8,3 +8,4 @@ Terminal=false
 Categories=System;TerminalEmulator;
 Keywords=terminal;tmux;workflow;shell;stash;
 StartupNotify=true
+X-GNOME-UsesNotifications=true

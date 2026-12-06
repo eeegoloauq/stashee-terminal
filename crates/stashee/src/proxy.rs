@@ -11,10 +11,24 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitStatus;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use stashee_core::osc52::{self, Event};
+
+/// Sustained output thresholds for "finished printing" detection:
+/// a pane must produce at least this many bytes over at least this
+/// span without user input before 3 s of silence counts as "done".
+const MIN_BURST_DURATION: Duration = Duration::from_secs(2);
+const MIN_BURST_BYTES: usize = 256;
+const INPUT_GRACE: Duration = Duration::from_millis(1500);
+const IDLE_SETTLE: Duration = Duration::from_secs(3);
+
+enum WatchSignal {
+    Input,
+    Output(usize),
+    ExplicitAlert,
+}
 
 use crate::paths;
 
@@ -64,8 +78,15 @@ pub fn run(cmd: &[OsString]) -> i32 {
     };
     let raw_mode = stashee_pty::enter_raw_mode();
 
+    let pane_id = std::env::var("STASHEE_PANE_ID").unwrap_or_default();
+    let (watch_tx, watch_rx) = mpsc::channel::<WatchSignal>();
+    if !pane_id.is_empty() {
+        spawn_idle_watcher(pane_id.clone(), watch_rx);
+    }
+
     // Keys: pane → child. Exits with the process; a stuck read here
     // holds nothing the child's exit does not release.
+    let input_tx = watch_tx.clone();
     std::thread::spawn(move || {
         let mut keys = File::from(keys_fd);
         let mut stdin = io::stdin().lock();
@@ -74,6 +95,7 @@ pub fn run(cmd: &[OsString]) -> i32 {
             match stdin.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let _ = input_tx.send(WatchSignal::Input);
                     if keys.write_all(&buf[..n]).is_err() {
                         break;
                     }
@@ -117,7 +139,6 @@ pub fn run(cmd: &[OsString]) -> i32 {
     });
 
     // Output: child → pane, watched for OSC 52 copies, notifications, and bells.
-    let pane_id = std::env::var("STASHEE_PANE_ID").unwrap_or_default();
     let mut output = File::from(master);
     let mut stdout = io::stdout().lock();
     let mut scanner = osc52::Scanner::default();
@@ -135,11 +156,13 @@ pub fn run(cmd: &[OsString]) -> i32 {
                 {
                     break;
                 }
+                let _ = watch_tx.send(WatchSignal::Output(n));
                 for event in scanner.feed_events(&buf[..n]) {
                     match event {
                         Event::Copy(text) => copy_to_clipboard(text),
                         Event::Notify { title, body } if !pane_id.is_empty() => {
-                            send_alert(pane_id.clone(), title.unwrap_or_default(), body, false);
+                            let _ = watch_tx.send(WatchSignal::ExplicitAlert);
+                            send_alert(pane_id.clone(), "notify", title.unwrap_or_default(), body);
                         }
                         Event::Bell if !pane_id.is_empty() => {
                             let now = Instant::now();
@@ -147,7 +170,8 @@ pub fn run(cmd: &[OsString]) -> i32 {
                                 .is_none_or(|prev| now.duration_since(prev) >= bell_cooldown)
                             {
                                 last_bell = Some(now);
-                                send_alert(pane_id.clone(), String::new(), String::new(), true);
+                                let _ = watch_tx.send(WatchSignal::ExplicitAlert);
+                                send_alert(pane_id.clone(), "bell", String::new(), String::new());
                             }
                         }
                         Event::Notify { .. } | Event::Bell => {}
@@ -179,15 +203,79 @@ fn copy_to_clipboard(text: Vec<u8>) {
     });
 }
 
-/// Forward a notification or bell to the app's notify socket using a
-/// simple NUL-separated frame (`<pane_id>\0<kind>\0<title>\0<body>`).
-fn send_alert(pane_id: String, title: String, body: String, is_bell: bool) {
+/// Event-driven watcher that detects when sustained pane output
+/// (e.g. an AI agent streaming a response or a build running) settles
+/// into 3 s of silence. Sleeps with zero wakeups when the pane is idle.
+fn spawn_idle_watcher(pane_id: String, rx: mpsc::Receiver<WatchSignal>) {
+    std::thread::spawn(move || {
+        let mut last_input: Option<Instant> = None;
+        let mut burst_start: Option<Instant> = None;
+        let mut burst_bytes: usize = 0;
+        let mut armed = false;
+        let mut explicit_sent = false;
+
+        loop {
+            let signal = if armed {
+                match rx.recv_timeout(IDLE_SETTLE) {
+                    Ok(sig) => sig,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if !explicit_sent {
+                            send_alert(pane_id.clone(), "idle", String::new(), String::new());
+                        }
+                        burst_start = None;
+                        burst_bytes = 0;
+                        armed = false;
+                        explicit_sent = false;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(sig) => sig,
+                    Err(_) => break,
+                }
+            };
+
+            let now = Instant::now();
+            match signal {
+                WatchSignal::Input => {
+                    last_input = Some(now);
+                    burst_start = None;
+                    burst_bytes = 0;
+                    armed = false;
+                    explicit_sent = false;
+                }
+                WatchSignal::ExplicitAlert => {
+                    explicit_sent = true;
+                }
+                WatchSignal::Output(n) => {
+                    // Ignore echo/redraws immediately following user typing.
+                    if last_input.is_some_and(|t| now.duration_since(t) < INPUT_GRACE) {
+                        continue;
+                    }
+                    let start = *burst_start.get_or_insert(now);
+                    burst_bytes = burst_bytes.saturating_add(n);
+                    if !armed
+                        && burst_bytes >= MIN_BURST_BYTES
+                        && now.duration_since(start) >= MIN_BURST_DURATION
+                    {
+                        armed = true;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Forward a notification, bell, or idle-settled alert to the app's
+/// notify socket (`<pane_id>\0<kind>\0<title>\0<body>`).
+fn send_alert(pane_id: String, kind: &'static str, title: String, body: String) {
     std::thread::spawn(move || {
         let Ok(mut stream) = UnixStream::connect(paths::notify_socket()) else {
             return;
         };
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let kind = if is_bell { "bell" } else { "notify" };
         let frame = format!("{pane_id}\0{kind}\0{title}\0{body}");
         let _ = stream.write_all(frame.as_bytes());
     });

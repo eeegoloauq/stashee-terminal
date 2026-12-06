@@ -19,13 +19,24 @@ use crate::{paths, window};
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FRAME: u64 = (osc52::MAX_NOTIFY + 256) as u64;
 
-/// A notification or bell emitted by a pane's child process.
+/// What triggered a pane alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    /// Explicit OSC 9 / 99 / 777 desktop notification.
+    Notify,
+    /// Standalone terminal bell (`BEL`).
+    Bell,
+    /// Sustained output settled into silence (e.g. agent finished printing).
+    Idle,
+}
+
+/// A notification, bell, or idle-settled alert emitted by a pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneAlert {
     pub pane_id: String,
+    pub kind: AlertKind,
     pub title: Option<String>,
     pub body: String,
-    pub is_bell: bool,
 }
 
 /// Bind the notify socket and dispatch incoming alerts onto the GLib
@@ -95,18 +106,19 @@ fn parse_frame(bytes: &[u8]) -> Option<PaneAlert> {
     if pane_id.is_empty() {
         return None;
     }
-    let is_bell = match parts.next()? {
-        "bell" => true,
-        "notify" => false,
+    let kind = match parts.next()? {
+        "bell" => AlertKind::Bell,
+        "notify" => AlertKind::Notify,
+        "idle" => AlertKind::Idle,
         _ => return None,
     };
     let title = parts.next().unwrap_or("").trim();
     let body = parts.next().unwrap_or("").trim();
     Some(PaneAlert {
         pane_id: pane_id.to_owned(),
+        kind,
         title: (!title.is_empty()).then(|| title.to_owned()),
         body: body.to_owned(),
-        is_bell,
     })
 }
 
@@ -115,23 +127,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_notify_and_bell_frames() {
+    fn parses_notify_bell_and_idle_frames() {
         assert_eq!(
             parse_frame(b"ab12\0notify\0Claude\0Ready for review"),
             Some(PaneAlert {
                 pane_id: "ab12".to_owned(),
+                kind: AlertKind::Notify,
                 title: Some("Claude".to_owned()),
                 body: "Ready for review".to_owned(),
-                is_bell: false,
             })
         );
         assert_eq!(
             parse_frame(b"ab12\0bell\0\0"),
             Some(PaneAlert {
                 pane_id: "ab12".to_owned(),
+                kind: AlertKind::Bell,
                 title: None,
                 body: String::new(),
-                is_bell: true,
+            })
+        );
+        assert_eq!(
+            parse_frame(b"ab12\0idle\0\0"),
+            Some(PaneAlert {
+                pane_id: "ab12".to_owned(),
+                kind: AlertKind::Idle,
+                title: None,
+                body: String::new(),
             })
         );
     }

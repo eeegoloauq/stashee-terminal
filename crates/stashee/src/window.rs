@@ -742,7 +742,9 @@ pub fn handle_pane_alert(alert: crate::notify::PaneAlert) {
     };
     {
         let behavior = &ctx.config.borrow().behavior;
-        if !behavior.notifications || (alert.is_bell && !behavior.bell_notifications) {
+        if !behavior.notifications
+            || (alert.kind == crate::notify::AlertKind::Bell && !behavior.bell_notifications)
+        {
             return;
         }
     }
@@ -780,6 +782,8 @@ pub fn handle_pane_alert(alert: crate::notify::PaneAlert) {
         let notification = gio::Notification::new(title);
         let body = if !alert.body.is_empty() {
             alert.body.clone()
+        } else if alert.kind == crate::notify::AlertKind::Idle {
+            format!("Finished in {workflow_name}")
         } else {
             format!("Activity in {workflow_name}")
         };
