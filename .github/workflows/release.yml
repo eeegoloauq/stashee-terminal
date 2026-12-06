@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-fedora:
@@ -17,8 +17,8 @@ jobs:
     steps:
       - name: Install build dependencies
         run: dnf install -y nodejs git gcc gcc-c++ rust cargo gtk4-devel libadwaita-devel vte291-gtk4-devel rpm-build
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -37,19 +37,10 @@ jobs:
             --define "version $rpm_version" \
             --define "srcroot $PWD" \
             --define "_rpmdir $PWD/dist"
-      # actions/checkout leaves the tag peeled (checkout#290), so
-      # re-fetch the annotated object to read the release notes off it.
-      - name: Release notes from the tag message
-        run: |
-          git config --global --add safe.directory "$PWD"
-          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-          git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "${GITHUB_REF_NAME}" > "$RUNNER_TEMP/notes.md"
-      - name: Attach RPM to the GitHub release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v7
         with:
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          body_path: ${{ runner.temp }}/notes.md
-          files: dist/x86_64/stashee-*.rpm
+          name: rpm
+          path: dist/x86_64/stashee-*.rpm
 
   build-arch:
     runs-on: ubuntu-latest
@@ -57,8 +48,8 @@ jobs:
     steps:
       - name: Install build dependencies
         run: pacman -Syu --noconfirm gcc pkgconf rust gtk4 libadwaita vte4 nodejs git fakeroot
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -82,16 +73,31 @@ jobs:
           su builder -c "cd '$PWD/packaging' && \
             STASHEE_SRC='$PWD' STASHEE_VERSION='$pkg_version' PKGDEST='$PWD/dist' \
             makepkg -f --nodeps"
-      # Same notes as build-fedora: whichever job creates the release
-      # first sets the body, the other writes the identical text.
-      - name: Release notes from the tag message
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch
+          path: dist/stashee-*.pkg.tar.zst
+
+  publish:
+    needs: [build-fedora, build-arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Collect release files
         run: |
-          git config --global --add safe.directory "$PWD"
-          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-          git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "${GITHUB_REF_NAME}" > "$RUNNER_TEMP/notes.md"
-      - name: Attach package to the GitHub release
-        uses: softprops/action-gh-release@v2
+          mkdir -p dist
+          find artifacts -type f \( -name '*.rpm' -o -name '*.pkg.tar.zst' \) -exec cp {} dist/ \;
+          cd dist && sha256sum * > SHA256SUMS
+      - id: notes
+        uses: eeegoloauq/.github/actions/tag-release-notes@main
+      - uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
-          body_path: ${{ runner.temp }}/notes.md
-          files: dist/stashee-*.pkg.tar.zst
+          body_path: ${{ steps.notes.outputs.path }}
+          files: dist/*
+      - uses: eeegoloauq/.github/actions/prune-prereleases@main
