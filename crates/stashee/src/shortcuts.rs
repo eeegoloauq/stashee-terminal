@@ -79,6 +79,8 @@ pub(crate) fn show(ctx: &Rc<Ctx>) {
         ("New pane", &keys.new_pane),
         ("New SSH pane", &keys.new_ssh_pane),
         ("Close pane", &keys.close_pane),
+        ("Zoom pane", &keys.zoom_pane),
+        ("Find in pane", &keys.search),
     ] {
         if let Some(caps) = keycaps(accel) {
             panes.push(shortcut_row(title, &caps));

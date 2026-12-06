@@ -19,7 +19,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gtk4 = { version = "0.11", features = ["v4_14"] }
 # v1_5 (same Fedora 40+ baseline): AlertDialog
 libadwaita = { version = "0.9", features = ["v1_5"] }
-vte4 = "0.10"
+# v0_70 (Fedora 37+ / Ubuntu 22.10+): check_hyperlink_at, check_match_at
+vte4 = { version = "0.10", features = ["v0_70"] }
 
 # Dropping `stt` (--no-default-features) builds the recording UI
 # without the ONNX stack — for build hosts that cannot let ort fetch

@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   publish:
+    # Prerelease tags (e.g. v0.2.2-beta.1) must not overwrite the stable AUR package.
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

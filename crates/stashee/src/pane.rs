@@ -66,6 +66,10 @@ pub struct Pane {
     pub child_pid: Rc<Cell<Option<gtk::glib::Pid>>>,
     /// Only SSH panes have a transport worth probing after resume.
     pub is_ssh: bool,
+    /// Hover OSD zoom toggle; shown only when the workflow has >1 pane.
+    pub zoom_button: gtk::Button,
+    /// In-pane search bar overlay (`Ctrl+Shift+F`).
+    pub search: crate::search::SearchBar,
 }
 
 /// Shared by all panes: `on_exited` fires when the pane's process ends
@@ -83,6 +87,10 @@ pub struct Callbacks {
     pub on_paste: Rc<dyn Fn(&str)>,
     /// Files dragged onto the pane from outside the app.
     pub on_file_drop: OnFileDrop,
+    /// Hover OSD zoom toggle clicked for this pane.
+    pub on_zoom: Rc<dyn Fn(&str)>,
+    /// Hover OSD close button clicked for this pane (routed through close_guard).
+    pub on_close: Rc<dyn Fn(&str)>,
 }
 
 pub type OnDirChanged = Rc<dyn Fn(&str, PathBuf)>;
@@ -102,6 +110,7 @@ pub fn build(
         .vexpand(true)
         .build();
     style(&terminal, config);
+    install_links(&terminal);
 
     let focus = gtk::EventControllerFocus::new();
     let id = spec.id.clone();
@@ -317,24 +326,55 @@ pub fn build(
     inner.append(&banner);
     inner.append(&terminal);
 
-    // The drag handle: an OSD chip in the top-right corner, revealed
-    // on hover (CSS `.pane-hover .drag-handle`). Dragging the pane's
-    // body can't be the gesture — that is VTE text selection — so the
-    // handle is the visible, modifier-free way to move a pane.
+    // Hover-revealed OSD pill in the top-right corner: drag handle,
+    // zoom toggle (when the workflow has multiple panes), and close.
+    // Floats above the terminal with zero layout impact.
     let handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
-    handle.add_css_class("drag-handle");
-    handle.set_halign(gtk::Align::End);
-    handle.set_valign(gtk::Align::Start);
-    handle.set_margin_top(10);
-    handle.set_margin_end(10);
+    handle.add_css_class("pane-control-handle");
     handle.set_tooltip_text(Some(
         "Move pane: drop on a pane to swap, on a workflow to transfer",
     ));
     handle.set_cursor_from_name(Some("grab"));
 
+    let zoom_button = gtk::Button::from_icon_name("view-fullscreen-symbolic");
+    zoom_button.add_css_class("flat");
+    zoom_button.add_css_class("pane-control-btn");
+    zoom_button.set_focusable(false);
+    zoom_button.set_visible(false);
+    zoom_button.set_tooltip_text(Some("Zoom pane (Ctrl+Shift+Z)"));
+    {
+        let id = spec.id.clone();
+        let on_zoom = callbacks.on_zoom.clone();
+        zoom_button.connect_clicked(move |_| on_zoom(&id));
+    }
+
+    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+    close_button.add_css_class("flat");
+    close_button.add_css_class("pane-control-btn");
+    close_button.set_focusable(false);
+    close_button.set_tooltip_text(Some("Close pane (Ctrl+Shift+W)"));
+    {
+        let id = spec.id.clone();
+        let on_close = callbacks.on_close.clone();
+        close_button.connect_clicked(move |_| on_close(&id));
+    }
+
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    controls.add_css_class("pane-controls");
+    controls.set_halign(gtk::Align::End);
+    controls.set_valign(gtk::Align::Start);
+    controls.set_margin_top(10);
+    controls.set_margin_end(10);
+    controls.append(&handle);
+    controls.append(&zoom_button);
+    controls.append(&close_button);
+
     let root = gtk::Overlay::new();
     root.set_child(Some(&inner));
-    root.add_overlay(&handle);
+    root.add_overlay(&controls);
+
+    let search = crate::search::SearchBar::new(&terminal, &root);
+    root.add_overlay(search.widget());
 
     let motion = gtk::EventControllerMotion::new();
     {
@@ -419,6 +459,8 @@ pub fn build(
         reconnecting,
         child_pid,
         is_ssh: matches!(spec.kind, PaneKind::Ssh { .. }),
+        zoom_button,
+        search,
     }
 }
 
@@ -463,10 +505,13 @@ fn spawn(
     let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
 
     // Explicitly inherit our environment — an empty envv would spawn
-    // the child with no environment at all.
-    let envv_owned: Vec<String> = std::env::vars()
+    // the child with no environment at all. Also tag the pane id so
+    // the proxy can attribute notifications and bells to this pane.
+    let mut envv_owned: Vec<String> = std::env::vars()
+        .filter(|(key, _)| key != "STASHEE_PANE_ID")
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
+    envv_owned.push(format!("STASHEE_PANE_ID={id}"));
     let envv: Vec<&str> = envv_owned.iter().map(String::as_str).collect();
 
     let id = id.to_owned();
@@ -527,6 +572,63 @@ fn style(terminal: &vte4::Terminal, config: &Config) {
     let palette_owned: Vec<gtk::gdk::RGBA> = PALETTE.iter().map(|hex| color(hex)).collect();
     let palette: Vec<&gtk::gdk::RGBA> = palette_owned.iter().collect();
     terminal.set_colors(Some(&color(FOREGROUND)), Some(&background), &palette);
+}
+
+/// Enable OSC 8 hyperlinks, regex URL detection, and Ctrl+Click to open
+/// links in the user's browser. Plain clicks stay with VTE and tmux.
+fn install_links(terminal: &vte4::Terminal) {
+    // PCRE2_MULTILINE (0x0000_0400) | PCRE2_UTF (0x0008_0000)
+    const PCRE2_FLAGS: u32 = 0x0000_0400 | 0x0008_0000;
+    const URL_REGEX: &str = r#"https?://[^\s<>"'`{}|\\^\x00-\x1f]+"#;
+
+    terminal.set_allow_hyperlink(true);
+    match vte4::Regex::for_match(URL_REGEX, PCRE2_FLAGS) {
+        Ok(regex) => {
+            let tag = terminal.match_add_regex(&regex, 0);
+            terminal.match_set_cursor_name(tag, "pointer");
+        }
+        Err(err) => tracing::warn!("URL regex compilation failed: {err}"),
+    }
+
+    let click = gtk::GestureClick::new();
+    click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 1 {
+            return;
+        }
+        if !gesture
+            .current_event_state()
+            .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        {
+            return;
+        }
+        let Some(terminal) = gesture.widget().and_downcast::<vte4::Terminal>() else {
+            return;
+        };
+        let uri = terminal
+            .check_hyperlink_at(x, y)
+            .map(|s| s.to_string())
+            .or_else(|| {
+                let (matched, _) = terminal.check_match_at(x, y);
+                matched.map(|s| stashee_core::url::trim_trailing_punctuation(&s).to_owned())
+            });
+        let Some(uri) = uri else {
+            return;
+        };
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let parent = terminal.root().and_downcast::<gtk::Window>();
+        gtk::UriLauncher::new(&uri).launch(
+            parent.as_ref(),
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                if let Err(err) = result {
+                    tracing::warn!("cannot open link {uri}: {err}");
+                }
+            },
+        );
+    });
+    terminal.add_controller(click);
 }
 
 fn color(hex: &str) -> gtk::gdk::RGBA {

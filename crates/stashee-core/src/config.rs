@@ -69,12 +69,19 @@ impl Default for Appearance {
 #[serde(default)]
 pub struct Behavior {
     pub confirm_workflow_delete: bool,
+    /// Desktop notifications & sidebar badges for OSC 9/99/777 sequences
+    /// emitted by unfocused panes (e.g. AI agents finishing a turn).
+    pub notifications: bool,
+    /// Also notify on standalone terminal bells (`BEL`) from unfocused panes.
+    pub bell_notifications: bool,
 }
 
 impl Default for Behavior {
     fn default() -> Self {
         Self {
             confirm_workflow_delete: true,
+            notifications: true,
+            bell_notifications: true,
         }
     }
 }
@@ -110,6 +117,8 @@ pub struct Keys {
     pub new_pane: String,
     pub new_ssh_pane: String,
     pub close_pane: String,
+    pub zoom_pane: String,
+    pub search: String,
     pub focus_left: String,
     pub focus_right: String,
     pub focus_up: String,
@@ -125,6 +134,8 @@ impl Default for Keys {
             new_pane: "<Ctrl>t".to_owned(),
             new_ssh_pane: "<Ctrl><Shift>t".to_owned(),
             close_pane: "<Ctrl><Shift>w".to_owned(),
+            zoom_pane: "<Ctrl><Shift>z".to_owned(),
+            search: "<Ctrl><Shift>f".to_owned(),
             focus_left: "<Alt>Left".to_owned(),
             focus_right: "<Alt>Right".to_owned(),
             focus_up: "<Alt>Up".to_owned(),
@@ -162,6 +173,14 @@ impl Config {
 ## Ask for confirmation before deleting a workflow.
 # confirm_workflow_delete = true
 
+## Desktop notifications and sidebar badges when an unfocused pane
+## emits a notification (OSC 9 / 99 / 777 — e.g. an AI agent finishing).
+# notifications = true
+
+## Also treat a standalone terminal bell (BEL) in an unfocused pane as
+## a notification. Ignored when notifications = false.
+# bell_notifications = true
+
 [keys]
 ## GTK accelerator syntax: modifiers in angle brackets, then the key —
 ## \"<Ctrl><Shift>t\", \"<Alt>Left\", \"F11\". Set a binding to \"\" to
@@ -169,6 +188,8 @@ impl Config {
 # new_pane = \"<Ctrl>t\"
 # new_ssh_pane = \"<Ctrl><Shift>t\"
 # close_pane = \"<Ctrl><Shift>w\"
+# zoom_pane = \"<Ctrl><Shift>z\"
+# search = \"<Ctrl><Shift>f\"
 # focus_left = \"<Alt>Left\"
 # focus_right = \"<Alt>Right\"
 # focus_up = \"<Alt>Up\"

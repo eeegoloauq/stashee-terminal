@@ -118,6 +118,29 @@ pub(crate) fn install_shortcuts(ctx: &Rc<Ctx>, window: &adw::ApplicationWindow) 
             });
         }
     }
+    if let Some((keyval, modifiers)) = parse(
+        &keys.zoom_pane,
+        &defaults.zoom_pane,
+        "zoom_pane",
+        &mut warnings,
+    ) {
+        let ctx = ctx.clone();
+        bindings.push(Binding {
+            keyval,
+            modifiers,
+            run: Box::new(move || crate::window::toggle_zoom_focused(&ctx)),
+        });
+    }
+    if let Some((keyval, modifiers)) =
+        parse(&keys.search, &defaults.search, "search", &mut warnings)
+    {
+        let ctx = ctx.clone();
+        bindings.push(Binding {
+            keyval,
+            modifiers,
+            run: Box::new(move || crate::window::open_search(&ctx)),
+        });
+    }
     // Alt by default because the obvious alternatives are taken: GNOME
     // owns Ctrl+Alt+Arrows (workspaces), readline owns Ctrl+Arrows
     // (word motion). Same convention as Tilix and Terminator.

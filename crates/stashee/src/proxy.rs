@@ -12,9 +12,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitStatus;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use stashee_core::osc52;
+use stashee_core::osc52::{self, Event};
 
 use crate::paths;
 
@@ -116,10 +116,13 @@ pub fn run(cmd: &[OsString]) -> i32 {
         std::process::exit(code);
     });
 
-    // Output: child → pane, watched for OSC 52 copies.
+    // Output: child → pane, watched for OSC 52 copies, notifications, and bells.
+    let pane_id = std::env::var("STASHEE_PANE_ID").unwrap_or_default();
     let mut output = File::from(master);
     let mut stdout = io::stdout().lock();
     let mut scanner = osc52::Scanner::default();
+    let mut last_bell: Option<Instant> = None;
+    let bell_cooldown = Duration::from_secs(2);
     let mut buf = [0u8; 8192];
     loop {
         match output.read(&mut buf) {
@@ -132,8 +135,23 @@ pub fn run(cmd: &[OsString]) -> i32 {
                 {
                     break;
                 }
-                for text in scanner.feed(&buf[..n]) {
-                    copy_to_clipboard(text);
+                for event in scanner.feed_events(&buf[..n]) {
+                    match event {
+                        Event::Copy(text) => copy_to_clipboard(text),
+                        Event::Notify { title, body } if !pane_id.is_empty() => {
+                            send_alert(pane_id.clone(), title.unwrap_or_default(), body, false);
+                        }
+                        Event::Bell if !pane_id.is_empty() => {
+                            let now = Instant::now();
+                            if last_bell
+                                .is_none_or(|prev| now.duration_since(prev) >= bell_cooldown)
+                            {
+                                last_bell = Some(now);
+                                send_alert(pane_id.clone(), String::new(), String::new(), true);
+                            }
+                        }
+                        Event::Notify { .. } | Event::Bell => {}
+                    }
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -158,6 +176,20 @@ fn copy_to_clipboard(text: Vec<u8>) {
         };
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let _ = stream.write_all(&text);
+    });
+}
+
+/// Forward a notification or bell to the app's notify socket using a
+/// simple NUL-separated frame (`<pane_id>\0<kind>\0<title>\0<body>`).
+fn send_alert(pane_id: String, title: String, body: String, is_bell: bool) {
+    std::thread::spawn(move || {
+        let Ok(mut stream) = UnixStream::connect(paths::notify_socket()) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let kind = if is_bell { "bell" } else { "notify" };
+        let frame = format!("{pane_id}\0{kind}\0{title}\0{body}");
+        let _ = stream.write_all(frame.as_bytes());
     });
 }
 

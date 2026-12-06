@@ -68,6 +68,13 @@ pub fn clipboard_socket() -> PathBuf {
         .join("clipboard.sock")
 }
 
+/// Unix socket where the running app receives OSC 9/99/777 notifications
+/// and standalone BELs from the pane-side proxies (notify.rs serves it,
+/// proxy.rs connects).
+pub fn notify_socket() -> PathBuf {
+    glib::user_runtime_dir().join("stashee").join("notify.sock")
+}
+
 const TMUX_CONF: &str = include_str!("../data/tmux.conf");
 
 /// tmux needs a real file path for `-f`, so the bundled config is

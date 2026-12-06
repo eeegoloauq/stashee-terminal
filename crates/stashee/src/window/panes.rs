@@ -228,6 +228,7 @@ pub(super) fn add_pane(ctx: &Rc<Ctx>, spec: PaneSpec) {
         if let Some(view) = views.get_mut(index) {
             view.panes.push(pane);
             view.focused = Some(spec.id.clone());
+            view.zoomed = None;
         }
     }
     refresh_view(ctx, index);
@@ -405,6 +406,49 @@ pub(super) fn remove_pane(ctx: &Rc<Ctx>, id: &str) {
     }
 }
 
+/// Toggle zoom on the active workflow's focused pane (`Ctrl+Shift+Z`).
+pub(crate) fn toggle_zoom_focused(ctx: &Rc<Ctx>) {
+    if let Some(id) = focused_pane_id(ctx) {
+        toggle_zoom(ctx, &id);
+    }
+}
+
+/// Toggle zoom for a specific pane (only meaningful when its workflow
+/// has more than one pane).
+pub(super) fn toggle_zoom(ctx: &Rc<Ctx>, id: &str) {
+    let target = {
+        let mut views = ctx.views.borrow_mut();
+        views
+            .iter_mut()
+            .enumerate()
+            .find(|(_, view)| view.panes.iter().any(|pane| pane.id == id))
+            .and_then(|(index, view)| {
+                if view.panes.len() <= 1 {
+                    return None;
+                }
+                if view.zoomed.as_deref() == Some(id) {
+                    view.zoomed = None;
+                } else {
+                    view.zoomed = Some(id.to_owned());
+                    view.focused = Some(id.to_owned());
+                }
+                let terminal = view
+                    .panes
+                    .iter()
+                    .find(|pane| pane.id == id)
+                    .map(|pane| pane.terminal.clone());
+                Some((index, terminal))
+            })
+    };
+    let Some((index, terminal)) = target else {
+        return;
+    };
+    refresh_view(ctx, index);
+    if let Some(terminal) = terminal {
+        terminal.grab_focus();
+    }
+}
+
 /// The close key: closes an idle shell at once, asks first when the
 /// pane runs something or cannot be checked (close_guard.rs).
 pub(super) fn close_focused_pane(ctx: &Rc<Ctx>) {
@@ -416,13 +460,19 @@ pub(super) fn close_focused_pane(ctx: &Rc<Ctx>) {
             .find(|view| view.name.eq_ignore_ascii_case(&active))
             .and_then(|view| view.focused.clone())
     };
-    let Some(id) = focused else {
-        return;
-    };
-    let Some(closing) = closing(ctx, &id) else {
+    if let Some(id) = focused {
+        request_close_pane(ctx, &id);
+    }
+}
+
+/// Guarded close for a specific pane id — shared by `Ctrl+Shift+W` and
+/// the pane's hover close button.
+pub(super) fn request_close_pane(ctx: &Rc<Ctx>, id: &str) {
+    let Some(closing) = closing(ctx, id) else {
         return;
     };
     let probe = closing.probe();
+    let id = id.to_owned();
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
         let activity = gio::spawn_blocking(move || close_guard::probe(probe))
