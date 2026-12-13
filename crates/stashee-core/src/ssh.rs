@@ -85,6 +85,8 @@ pub fn attach_remote_argv(
     if let Some(run) = run {
         argv.push(crate::tmux::shell_quote(&crate::tmux::run_then_shell(run)));
     }
+    let scrollbars_cmd =
+        crate::tmux::shell_quote(&format!("set-option -t {session} pane-scrollbars on"));
     argv.extend([
         "\\;".to_owned(),
         "set-option".to_owned(),
@@ -98,6 +100,11 @@ pub fn attach_remote_argv(
         session.to_owned(),
         "status".to_owned(),
         "off".to_owned(),
+        "\\;".to_owned(),
+        "if-shell".to_owned(),
+        "-F".to_owned(),
+        "'#{>=:#{version},3.6}'".to_owned(),
+        scrollbars_cmd,
     ]);
     argv
 }
@@ -355,6 +362,11 @@ mod tests {
                 "stashee-srv-abc123",
                 "status",
                 "off",
+                "\\;",
+                "if-shell",
+                "-F",
+                "'#{>=:#{version},3.6}'",
+                "'set-option -t stashee-srv-abc123 pane-scrollbars on'",
             ]
         );
     }
@@ -370,7 +382,7 @@ mod tests {
         let tail: Vec<&str> = argv
             .iter()
             .rev()
-            .take(16)
+            .take(21)
             .rev()
             .map(String::as_str)
             .collect();
@@ -393,6 +405,11 @@ mod tests {
                 "stashee-myproj-abc123",
                 "status",
                 "off",
+                "\\;",
+                "if-shell",
+                "-F",
+                "'#{>=:#{version},3.6}'",
+                "'set-option -t stashee-myproj-abc123 pane-scrollbars on'",
             ]
         );
     }
