@@ -58,8 +58,8 @@ window.stashee .sidebar-panel list {
   transition: opacity 150ms ease-out;
   background-color: rgba(16, 18, 26, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 8px;
-  padding: 2px 4px;
+  border-radius: 10px;
+  padding: 3px 5px;
   color: rgba(255, 255, 255, 0.65);
 }
 
@@ -86,7 +86,9 @@ window.stashee .sidebar-panel list {
 }
 
 .pane-control-handle {
-  padding: 2px 6px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px 6px;
 }
 
 .pane-control-handle:hover {
@@ -94,16 +96,53 @@ window.stashee .sidebar-panel list {
 }
 
 .pane-control-btn {
-  min-width: 22px;
-  min-height: 22px;
-  padding: 2px;
-  border-radius: 6px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+  border-radius: 7px;
   color: rgba(255, 255, 255, 0.7);
 }
 
 .pane-control-btn:hover {
   background-color: rgba(255, 255, 255, 0.12);
   color: rgba(255, 255, 255, 0.95);
+}
+
+.pane-control-muted {
+  color: rgba(249, 240, 107, 0.85);
+}
+
+/* Thin overlay scrollbar along the right edge of a pane (scrollbar.rs).
+ * Auto-hides when the pointer leaves; expands slightly on hover. */
+.pane-scrollbar {
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+  background: transparent;
+}
+
+.pane-hover .pane-scrollbar,
+.pane-scrolling .pane-scrollbar,
+.pane-scrollbar:hover {
+  opacity: 1;
+}
+
+.pane-scrollbar trough {
+  background: transparent;
+  min-width: 8px;
+}
+
+.pane-scrollbar slider {
+  min-width: 5px;
+  min-height: 28px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.24);
+  transition: background-color 120ms ease-out, min-width 120ms ease-out;
+}
+
+.pane-scrollbar:hover slider,
+.pane-scrollbar slider:active {
+  min-width: 7px;
+  background-color: rgba(255, 255, 255, 0.5);
 }
 
 /* Voice recording pill (voice.rs): an OSD chip floating at the bottom

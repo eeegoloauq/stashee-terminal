@@ -89,6 +89,8 @@ pub(crate) struct Ctx {
     pub(crate) voice: RefCell<crate::voice::VoiceCtl>,
     /// Workflows with unread notifications/bells while inactive.
     attention: RefCell<HashSet<String>>,
+    /// Panes whose notifications are muted for this session.
+    muted_panes: RefCell<HashSet<String>>,
 }
 
 pub fn present(app: &adw::Application) {
@@ -290,6 +292,7 @@ fn build(app: &adw::Application) -> Result<adw::ApplicationWindow> {
         resume_watch: RefCell::new(None),
         voice: RefCell::new(crate::voice::VoiceCtl::default()),
         attention: RefCell::new(HashSet::new()),
+        muted_panes: RefCell::new(HashSet::new()),
     });
 
     // Clear desktop notifications for the active workflow when the user
@@ -578,6 +581,8 @@ fn callbacks(ctx: &Rc<Ctx>) -> pane::Callbacks {
     let for_paste = ctx.clone();
     let for_files = ctx.clone();
     let for_zoom = ctx.clone();
+    let for_voice = ctx.clone();
+    let for_mute = ctx.clone();
     let for_close = ctx.clone();
     let for_media = ctx.clone();
     pane::Callbacks {
@@ -599,6 +604,20 @@ fn callbacks(ctx: &Rc<Ctx>) -> pane::Callbacks {
         on_paste: Rc::new(move |id| crate::dnd::paste_into(&for_paste, id)),
         on_file_drop: Rc::new(move |id, files| crate::dnd::files_dropped(&for_files, id, files)),
         on_zoom: Rc::new(move |id| toggle_zoom(&for_zoom, id)),
+        on_voice: Rc::new(move |id| {
+            let terminal = for_voice
+                .views
+                .borrow()
+                .iter()
+                .flat_map(|view| view.panes.iter())
+                .find(|pane| pane.id == id)
+                .map(|pane| pane.terminal.clone());
+            if let Some(terminal) = terminal {
+                terminal.grab_focus();
+            }
+            crate::voice::toggle(&for_voice);
+        }),
+        on_mute: Rc::new(move |id| toggle_pane_mute(&for_mute, id)),
         on_close: Rc::new(move |id| request_close_pane(&for_close, id)),
         on_open_media: Rc::new(move |id, path| crate::dnd::open_media(&for_media, id, &path)),
     }
@@ -737,26 +756,65 @@ fn clear_attention(ctx: &Rc<Ctx>, workflow_name: &str) {
     }
 }
 
+fn toggle_pane_mute(ctx: &Rc<Ctx>, pane_id: &str) {
+    let muted = {
+        let mut set = ctx.muted_panes.borrow_mut();
+        if set.contains(pane_id) {
+            set.remove(pane_id);
+            false
+        } else {
+            set.insert(pane_id.to_owned());
+            true
+        }
+    };
+    let button = ctx
+        .views
+        .borrow()
+        .iter()
+        .flat_map(|view| view.panes.iter())
+        .find(|pane| pane.id == pane_id)
+        .map(|pane| pane.mute_button.clone());
+    if let Some(button) = button {
+        if muted {
+            button.set_icon_name("notifications-disabled-symbolic");
+            button.add_css_class("pane-control-muted");
+            button.set_tooltip_text(Some("Unmute notifications for this pane"));
+        } else {
+            button.set_icon_name("notifications-symbolic");
+            button.remove_css_class("pane-control-muted");
+            button.set_tooltip_text(Some("Mute notifications for this pane"));
+        }
+    }
+}
+
 /// Handle a notification or bell forwarded from a pane proxy.
 pub fn handle_pane_alert(alert: crate::notify::PaneAlert) {
     let Some(ctx) = CTX.with(|slot| slot.borrow().clone()) else {
         return;
     };
+    if ctx.muted_panes.borrow().contains(&alert.pane_id) {
+        return;
+    }
     {
         let behavior = &ctx.config.borrow().behavior;
         if !behavior.notifications
             || (alert.kind == crate::notify::AlertKind::Bell && !behavior.bell_notifications)
+            || (alert.kind == crate::notify::AlertKind::Idle && !behavior.idle_notifications)
         {
             return;
         }
     }
-    let workflow_name = ctx
-        .views
-        .borrow()
-        .iter()
-        .find(|view| view.panes.iter().any(|pane| pane.id == alert.pane_id))
-        .map(|view| view.name.clone());
-    let Some(workflow_name) = workflow_name else {
+    let pane_target = ctx.views.borrow().iter().find_map(|view| {
+        view.panes
+            .iter()
+            .find(|pane| pane.id == alert.pane_id)
+            .map(|pane| {
+                let local_session =
+                    (pane.stashed && !pane.is_ssh).then(|| pane.session.borrow().clone());
+                (view.name.clone(), local_session)
+            })
+    });
+    let Some((workflow_name, local_session)) = pane_target else {
         return;
     };
 
@@ -776,15 +834,17 @@ pub fn handle_pane_alert(alert: crate::notify::PaneAlert) {
     }
 
     if !window_active && let Some(app) = ctx.window.upgrade().and_then(|win| win.application()) {
-        let title = alert.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(
-            if alert.kind == crate::notify::AlertKind::Prompt {
+        let title = alert
+            .title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(if alert.kind == crate::notify::AlertKind::Prompt {
                 "Action required"
             } else {
                 &workflow_name
-            },
-        );
-        let notification = gio::Notification::new(title);
-        let body = if !alert.body.is_empty() {
+            })
+            .to_owned();
+        let fallback_body = if !alert.body.is_empty() {
             alert.body.clone()
         } else {
             match alert.kind {
@@ -797,13 +857,52 @@ pub fn handle_pane_alert(alert: crate::notify::PaneAlert) {
                 }
             }
         };
-        notification.set_body(Some(&body));
-        notification.set_default_action_and_target_value(
-            "app.focus-pane",
-            Some(&alert.pane_id.to_variant()),
-        );
-        app.send_notification(Some(&format!("pane-{}", alert.pane_id)), &notification);
+        let high_priority = alert.kind == crate::notify::AlertKind::Prompt;
+        let pane_id = alert.pane_id.clone();
+
+        // When no explicit body was supplied and the pane is a local
+        // stashed tmux session, capture its last visible line off-thread
+        // so the notification carries real context instead of a generic label.
+        if alert.body.is_empty()
+            && let Some(session) = local_session
+        {
+            glib::MainContext::default().spawn_local(async move {
+                let captured = gio::spawn_blocking(move || capture_last_line(&session))
+                    .await
+                    .ok()
+                    .flatten();
+                let body = captured.unwrap_or(fallback_body);
+                send_desktop_notification(&app, &pane_id, &title, &body, high_priority);
+            });
+        } else {
+            send_desktop_notification(&app, &pane_id, &title, &fallback_body, high_priority);
+        }
     }
+}
+
+fn send_desktop_notification(
+    app: &gtk::Application,
+    pane_id: &str,
+    title: &str,
+    body: &str,
+    high_priority: bool,
+) {
+    let notification = gio::Notification::new(title);
+    notification.set_body(Some(body));
+    if high_priority {
+        notification.set_priority(gio::NotificationPriority::High);
+    }
+    notification.set_default_action_and_target_value("app.focus-pane", Some(&pane_id.to_variant()));
+    app.send_notification(Some(&format!("pane-{pane_id}")), &notification);
+}
+
+fn capture_last_line(session: &str) -> Option<String> {
+    let argv = tmux::capture_pane_argv(session);
+    let out = Command::new(&argv[0]).args(&argv[1..]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    tmux::last_non_empty_line(&String::from_utf8_lossy(&out.stdout), 120)
 }
 
 /// Raise the window, switch to the workflow owning `pane_id`, and focus

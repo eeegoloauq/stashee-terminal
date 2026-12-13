@@ -10,6 +10,7 @@ mod notify;
 mod pane;
 mod paths;
 mod proxy;
+mod scrollbar;
 mod search;
 mod settings;
 mod shortcuts;
@@ -50,6 +51,7 @@ fn main() -> glib::ExitCode {
     match parse_args() {
         Cli::List => return cli::list(),
         Cli::Config => return cli::edit_config(),
+        Cli::Notify { title, body } => return cli::notify(title.as_deref(), &body),
         Cli::Welcome => return cli::welcome(),
         Cli::Help => {
             use std::io::IsTerminal;
@@ -114,6 +116,10 @@ enum Cli {
     Open,
     List,
     Config,
+    Notify {
+        title: Option<String>,
+        body: String,
+    },
     /// Hidden: the first-run pane's greeting (see window.rs).
     Welcome,
     Help,
@@ -140,10 +146,35 @@ fn parse_args() -> Cli {
         [command] if command == "help" => Cli::Help,
         [command] if command == "list" => Cli::List,
         [command] if command == "config" => Cli::Config,
+        [command, rest @ ..] if command == "notify" => parse_notify_args(rest),
         [flag] if flag == "--welcome" => Cli::Welcome,
         [name] if !name.is_empty() && !name.starts_with('-') => Cli::Open,
         [arg] => Cli::Error(format!("unexpected argument {arg:?}")),
         _ => Cli::Error("expected at most one argument".to_owned()),
+    }
+}
+
+fn parse_notify_args(args: &[String]) -> Cli {
+    let mut title = None;
+    let mut body_parts = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--title" || arg == "-t" {
+            let Some(value) = iter.next() else {
+                return Cli::Error(format!("{arg} requires a value"));
+            };
+            title = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--title=") {
+            title = Some(value.to_owned());
+        } else if arg.starts_with('-') {
+            return Cli::Error(format!("unexpected option {arg:?} for notify"));
+        } else {
+            body_parts.push(arg.as_str());
+        }
+    }
+    Cli::Notify {
+        title,
+        body: body_parts.join(" "),
     }
 }
 

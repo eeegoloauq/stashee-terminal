@@ -68,6 +68,10 @@ pub struct Pane {
     pub is_ssh: bool,
     /// Hover OSD zoom toggle; shown only when the workflow has >1 pane.
     pub zoom_button: gtk::Button,
+    /// Hover OSD microphone toggle; shown only when `[voice] enabled = true`.
+    pub voice_button: gtk::Button,
+    /// Hover OSD mute-notifications toggle for this pane.
+    pub mute_button: gtk::Button,
     /// In-pane search bar overlay (`Ctrl+Shift+F`).
     pub search: crate::search::SearchBar,
 }
@@ -89,6 +93,10 @@ pub struct Callbacks {
     pub on_file_drop: OnFileDrop,
     /// Hover OSD zoom toggle clicked for this pane.
     pub on_zoom: Rc<dyn Fn(&str)>,
+    /// Hover OSD microphone button clicked for this pane.
+    pub on_voice: Rc<dyn Fn(&str)>,
+    /// Hover OSD mute-notifications button clicked for this pane.
+    pub on_mute: Rc<dyn Fn(&str)>,
     /// Hover OSD close button clicked for this pane (routed through close_guard).
     pub on_close: Rc<dyn Fn(&str)>,
     /// `Ctrl+Click` on a previewable media file path (image/PDF).
@@ -339,6 +347,29 @@ pub fn build(
     ));
     handle.set_cursor_from_name(Some("grab"));
 
+    let voice_button = gtk::Button::from_icon_name("audio-input-microphone-symbolic");
+    voice_button.add_css_class("flat");
+    voice_button.add_css_class("pane-control-btn");
+    voice_button.set_focusable(false);
+    voice_button.set_visible(config.voice.enabled);
+    voice_button.set_tooltip_text(Some("Dictate into pane (Ctrl+Shift+Space)"));
+    {
+        let id = spec.id.clone();
+        let on_voice = callbacks.on_voice.clone();
+        voice_button.connect_clicked(move |_| on_voice(&id));
+    }
+
+    let mute_button = gtk::Button::from_icon_name("notifications-symbolic");
+    mute_button.add_css_class("flat");
+    mute_button.add_css_class("pane-control-btn");
+    mute_button.set_focusable(false);
+    mute_button.set_tooltip_text(Some("Mute notifications for this pane"));
+    {
+        let id = spec.id.clone();
+        let on_mute = callbacks.on_mute.clone();
+        mute_button.connect_clicked(move |_| on_mute(&id));
+    }
+
     let zoom_button = gtk::Button::from_icon_name("view-fullscreen-symbolic");
     zoom_button.add_css_class("flat");
     zoom_button.add_css_class("pane-control-btn");
@@ -362,18 +393,27 @@ pub fn build(
         close_button.connect_clicked(move |_| on_close(&id));
     }
 
-    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     controls.add_css_class("pane-controls");
     controls.set_halign(gtk::Align::End);
     controls.set_valign(gtk::Align::Start);
     controls.set_margin_top(10);
     controls.set_margin_end(10);
     controls.append(&handle);
+    controls.append(&voice_button);
+    controls.append(&mute_button);
     controls.append(&zoom_button);
     controls.append(&close_button);
 
     let root = gtk::Overlay::new();
     root.set_child(Some(&inner));
+    crate::scrollbar::attach(
+        &root,
+        &terminal,
+        &session,
+        stashed,
+        matches!(spec.kind, PaneKind::Ssh { .. }),
+    );
     root.add_overlay(&controls);
 
     let search = crate::search::SearchBar::new(&terminal, &root);
@@ -463,6 +503,8 @@ pub fn build(
         child_pid,
         is_ssh: matches!(spec.kind, PaneKind::Ssh { .. }),
         zoom_button,
+        voice_button,
+        mute_button,
         search,
     }
 }
@@ -508,10 +550,12 @@ fn spawn(
     let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
 
     // Explicitly inherit our environment — an empty envv would spawn
-    // the child with no environment at all. Also tag the pane id so
-    // the proxy can attribute notifications and bells to this pane.
+    // the child with no environment at all. Drop `TERM` so VTE always
+    // advertises its own capability (never inheriting `TERM=dumb` from
+    // a non-interactive launcher), and tag the pane id so the proxy
+    // can attribute notifications and bells to this pane.
     let mut envv_owned: Vec<String> = std::env::vars()
-        .filter(|(key, _)| key != "STASHEE_PANE_ID")
+        .filter(|(key, _)| key != "STASHEE_PANE_ID" && key != "TERM")
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     envv_owned.push(format!("STASHEE_PANE_ID={id}"));
@@ -633,6 +677,11 @@ fn install_links(terminal: &vte4::Terminal, pane_id: &str, on_open_media: &OnOpe
             open_uri(&terminal, uri);
             return;
         }
+        if let Some(uri) = wrapped_url_at(&terminal, x, y) {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            open_uri(&terminal, uri);
+            return;
+        }
         let (matched, tag) = terminal.check_match_at(x, y);
         let Some(matched) = matched else {
             return;
@@ -647,6 +696,36 @@ fn install_links(terminal: &vte4::Terminal, pane_id: &str, on_open_media: &OnOpe
         }
     });
     terminal.add_controller(click);
+}
+
+/// Inspect a small window of rows around `(x, y)` to rejoin URLs that
+/// TUIs (`codex`, `agy`) hard-wrapped across multiple lines.
+fn wrapped_url_at(terminal: &vte4::Terminal, x: f64, y: f64) -> Option<String> {
+    let char_w = terminal.char_width() as f64;
+    let char_h = terminal.char_height() as f64;
+    let cols = terminal.column_count();
+    let rows = terminal.row_count();
+    if char_w <= 0.0 || char_h <= 0.0 || cols <= 0 || rows <= 0 {
+        return None;
+    }
+    let top_row = terminal
+        .vadjustment()
+        .map_or(0, |adj| adj.value().floor() as i64);
+    let col = (x / char_w).floor().clamp(0.0, (cols - 1) as f64) as usize;
+    let rel_row = (y / char_h).floor().clamp(0.0, (rows - 1) as f64) as i64;
+    let abs_row = top_row + rel_row;
+
+    let start_row = (abs_row - 3).max(top_row);
+    let end_row = (abs_row + 3).min(top_row + rows - 1);
+    let (Some(text), _) =
+        terminal.text_range_format(vte4::Format::Text, start_row, 0, end_row, cols - 1)
+    else {
+        return None;
+    };
+    let lines: Vec<&str> = text.as_str().split('\n').collect();
+    let clicked_idx = usize::try_from(abs_row - start_row).ok()?;
+    let term_cols = usize::try_from(cols).ok()?;
+    stashee_core::url::extract_wrapped_url_at(&lines, clicked_idx, col, term_cols)
 }
 
 fn open_uri(terminal: &vte4::Terminal, uri: String) {

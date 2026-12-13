@@ -77,6 +77,191 @@ pub fn trim_trailing_punctuation(mut url: &str) -> &str {
     url
 }
 
+/// Extract a URL at `(clicked_idx, clicked_col)` from a small slice of
+/// consecutive terminal rows, rejoining hard-wrapped continuation lines
+/// emitted by TUIs (e.g. `codex`, `agy`). Works whether the user clicked
+/// the first line or a continuation line.
+#[must_use]
+pub fn extract_wrapped_url_at(
+    lines: &[&str],
+    clicked_idx: usize,
+    clicked_col: usize,
+    term_cols: usize,
+) -> Option<String> {
+    if clicked_idx >= lines.len() {
+        return None;
+    }
+
+    // Walk backward from `clicked_idx` to locate the row where the URL
+    // starts (either the clicked row itself, or an earlier row whose URL
+    // continues seamlessly down through `clicked_idx`).
+    for start_idx in (0..=clicked_idx).rev() {
+        let Some((url_start_col, url_end_col, first_part)) =
+            find_url_on_line(lines[start_idx], start_idx == clicked_idx, clicked_col)
+        else {
+            continue;
+        };
+
+        if start_idx == clicked_idx {
+            // Clicked directly on the row containing `http(s)://`.
+            let mut joined = first_part.to_owned();
+            // Only look ahead if this URL runs to the end of its line.
+            if is_at_line_end(lines[start_idx], url_end_col) {
+                let mut prev_reached_edge = url_end_col + 4 >= term_cols;
+                let mut prev_part = first_part;
+                for &next_line in &lines[start_idx + 1..] {
+                    let Some((cont, full_line_token, cont_end_col)) =
+                        continuation_token(prev_part, next_line, prev_reached_edge)
+                    else {
+                        break;
+                    };
+                    joined.push_str(cont);
+                    if !full_line_token {
+                        break;
+                    }
+                    prev_part = cont;
+                    prev_reached_edge = cont_end_col + 4 >= term_cols;
+                }
+            }
+            let trimmed = trim_trailing_punctuation(&joined);
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+
+        // Clicked on a later row: the URL on `start_idx` must run to the
+        // end of its line and chain continuously through `clicked_idx`,
+        // with `clicked_col` landing inside the continuation token.
+        if !is_at_line_end(lines[start_idx], url_end_col) {
+            continue;
+        }
+        let mut joined = first_part.to_owned();
+        let mut prev_reached_edge = url_end_col + 4 >= term_cols;
+        let mut prev_part = first_part;
+        let mut hit_click = false;
+
+        for (offset, &next_line) in lines[start_idx + 1..].iter().enumerate() {
+            let row_idx = start_idx + 1 + offset;
+            let Some((cont, full_line_token, cont_end_col)) =
+                continuation_token(prev_part, next_line, prev_reached_edge)
+            else {
+                break;
+            };
+            let cont_start_col = next_line.chars().take_while(|c| c.is_whitespace()).count();
+            if row_idx == clicked_idx {
+                if clicked_col >= cont_start_col && clicked_col < cont_end_col {
+                    hit_click = true;
+                } else {
+                    break;
+                }
+            }
+            joined.push_str(cont);
+            if !full_line_token {
+                break;
+            }
+            prev_part = cont;
+            prev_reached_edge = cont_end_col + 4 >= term_cols;
+        }
+
+        if hit_click {
+            let trimmed = trim_trailing_punctuation(&joined);
+            return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        let _ = url_start_col;
+    }
+
+    None
+}
+
+/// Find an `http://` or `https://` token on `line`. When `must_cover_col`
+/// is true, only returns the token covering `col`; otherwise returns the
+/// last URL token on the line. Returns `(start_col, end_col, token)`.
+fn find_url_on_line(line: &str, must_cover_col: bool, col: usize) -> Option<(usize, usize, &str)> {
+    let mut best = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..]
+        .find("https://")
+        .into_iter()
+        .chain(line[search_from..].find("http://"))
+        .min()
+    {
+        let byte_start = search_from + rel;
+        let rest = &line[byte_start..];
+        let byte_len = rest
+            .char_indices()
+            .find(|&(_, ch)| !is_url_char(ch))
+            .map_or(rest.len(), |(idx, _)| idx);
+        let token = &rest[..byte_len];
+        let start_col = line[..byte_start].chars().count();
+        let end_col = start_col + token.chars().count();
+        if must_cover_col {
+            if col >= start_col && col < end_col {
+                return Some((start_col, end_col, token));
+            }
+        } else {
+            best = Some((start_col, end_col, token));
+        }
+        search_from = byte_start + byte_len.max(1);
+    }
+    best
+}
+
+fn is_at_line_end(line: &str, end_col: usize) -> bool {
+    line.chars().skip(end_col).all(char::is_whitespace)
+}
+
+/// Decide whether `next_line` continues a wrapped URL ending with `prev_part`.
+/// Returns `(continuation_token, is_only_token_on_line, token_end_col)`.
+fn continuation_token<'a>(
+    prev_part: &str,
+    next_line: &'a str,
+    prev_reached_edge: bool,
+) -> Option<(&'a str, bool, usize)> {
+    let trimmed = next_line.trim();
+    if trimmed.is_empty() || strip_http_scheme(trimmed).is_some() {
+        return None;
+    }
+    // If the previous part already ended with sentence-ending punctuation,
+    // don't glue the next line onto it.
+    if prev_part
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '.' | ',' | ';' | '!' | '?'))
+    {
+        return None;
+    }
+
+    let leading_ws = next_line.chars().take_while(|c| c.is_whitespace()).count();
+    let first_token = trimmed.split_whitespace().next()?;
+    let full_line_token = first_token.len() == trimmed.len();
+    if !first_token.chars().all(is_url_char) {
+        return None;
+    }
+
+    let end_col = leading_ws + first_token.chars().count();
+
+    if prev_reached_edge {
+        // Previous line hit the right margin: take the leading URL token.
+        return Some((first_token, full_line_token, end_col));
+    }
+
+    // Hard-wrapped inside a narrower TUI column: require the continuation
+    // line to be a single URL token with URL-like structure (e.g. path
+    // slash, query/fragment delimiters, or mid-word lowercase continuation).
+    if !full_line_token {
+        return None;
+    }
+    let has_url_syntax = first_token
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '&' | '=' | '#' | '%' | '_' | '-' | '.'));
+    let prev_mid_token = prev_part.chars().last().is_some_and(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '=' | '&' | '?' | '%')
+    });
+    if has_url_syntax && prev_mid_token {
+        Some((first_token, true, end_col))
+    } else {
+        None
+    }
+}
+
 /// True when `path` is a safe read-only previewable media file (image
 /// or PDF) eligible for `Ctrl+Click` open/download. Rejects executables,
 /// archives, scripts, control characters, and `..` traversal.
@@ -196,5 +381,39 @@ mod tests {
         assert!(!is_previewable_media("/tmp/install.sh"));
         assert!(!is_previewable_media("/tmp/app.rpm"));
         assert!(!is_previewable_media("/tmp/../secret.png"));
+    }
+
+    #[test]
+    fn wrapped_url_click_rejoins_from_either_line() {
+        let lines = [
+            "  Дифф для ревью:",
+            "  http://192.168.1.127:3000/eeegoloauq/homelab-in",
+            "  fra/compare/main...dev",
+            "  готово",
+        ];
+        let expected = Some(
+            "http://192.168.1.127:3000/eeegoloauq/homelab-infra/compare/main...dev".to_owned(),
+        );
+        // Click on first line
+        assert_eq!(extract_wrapped_url_at(&lines, 1, 10, 80), expected);
+        // Click on second line
+        assert_eq!(extract_wrapped_url_at(&lines, 2, 5, 80), expected);
+        // Click on prose line
+        assert_eq!(extract_wrapped_url_at(&lines, 3, 2, 80), None);
+    }
+
+    #[test]
+    fn wrapped_url_click_does_not_glue_separate_urls_or_prose() {
+        let separate = ["https://one.example.com", "https://two.example.com"];
+        assert_eq!(
+            extract_wrapped_url_at(&separate, 0, 5, 80).as_deref(),
+            Some("https://one.example.com")
+        );
+        let prose = ["See https://example.com", "for more details"];
+        assert_eq!(
+            extract_wrapped_url_at(&prose, 0, 8, 80).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(extract_wrapped_url_at(&prose, 1, 2, 80), None);
     }
 }

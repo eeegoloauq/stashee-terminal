@@ -145,6 +145,13 @@ fn reload_config(ctx: &Rc<Ctx>) {
         }
     }
     if new.voice != old.voice {
+        if new.voice.enabled != old.voice.enabled {
+            for view in ctx.views.borrow().iter() {
+                for pane in &view.panes {
+                    pane.voice_button.set_visible(new.voice.enabled);
+                }
+            }
+        }
         voice::apply_config(ctx);
     }
 }

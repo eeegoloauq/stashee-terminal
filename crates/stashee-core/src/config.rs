@@ -69,11 +69,16 @@ impl Default for Appearance {
 #[serde(default)]
 pub struct Behavior {
     pub confirm_workflow_delete: bool,
-    /// Desktop notifications & sidebar badges for OSC 9/99/777 sequences
-    /// emitted by unfocused panes (e.g. AI agents finishing a turn).
+    /// Desktop notifications & sidebar badges for explicit notifications
+    /// (`stashee notify`, OSC 9/99/777) and interactive prompts in
+    /// unfocused panes.
     pub notifications: bool,
     /// Also notify on standalone terminal bells (`BEL`) from unfocused panes.
     pub bell_notifications: bool,
+    /// Heuristic: also notify when sustained output settles into silence.
+    /// Off by default because dev servers and background logs trigger it;
+    /// prefer `stashee notify` in agent hooks instead.
+    pub idle_notifications: bool,
 }
 
 impl Default for Behavior {
@@ -82,6 +87,7 @@ impl Default for Behavior {
             confirm_workflow_delete: true,
             notifications: true,
             bell_notifications: true,
+            idle_notifications: false,
         }
     }
 }
@@ -174,12 +180,18 @@ impl Config {
 # confirm_workflow_delete = true
 
 ## Desktop notifications and sidebar badges when an unfocused pane
-## emits a notification (OSC 9 / 99 / 777 — e.g. an AI agent finishing).
+## emits a notification (`stashee notify`, OSC 9 / 99 / 777) or waits
+## on an interactive prompt.
 # notifications = true
 
 ## Also treat a standalone terminal bell (BEL) in an unfocused pane as
 ## a notification. Ignored when notifications = false.
 # bell_notifications = true
+
+## Heuristic: notify when sustained pane output settles into silence.
+## Off by default to avoid noise from dev servers and log streams;
+## prefer calling `stashee notify` from agent hooks.
+# idle_notifications = false
 
 [keys]
 ## GTK accelerator syntax: modifiers in angle brackets, then the key —

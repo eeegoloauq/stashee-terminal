@@ -53,7 +53,8 @@ crates/
                          renames, then remote ones
     close_guard.rs  is the pane busy? (tmux, ssh, /proc)
     pane.rs         Pane widget: VTE terminal, spawn, SSH reconnect, links,
-                    hover controls
+                    hover controls (drag, voice, mute, zoom, close)
+    scrollbar.rs    thin overlay scrollbar (VTE for plain, tmux for stashed)
     search.rs       in-pane search bar overlay (Ctrl+Shift+F)
     grid.rs         TilingGrid: animated tiling
     sidebar.rs      workflow list, Alt+N slots, context menu
@@ -117,8 +118,8 @@ Each pane is one `vte4::Terminal` running one tmux client, wrapped in
 `stashee --osc52-proxy` (VTE drops OSC 52 clipboard writes; the proxy relays
 bytes untouched and sends copies to the app over a unix socket).
 
-- Local: `tmux -L stashee -f {tmux.conf} start-server ; set -s set-clipboard
-  on ; new-session -A -s {name} -c {dir}`.
+- Local: `tmux -L stashee -f {tmux.conf} start-server ; source-file {tmux.conf}
+  ; new-session -A -s {name} -c {dir}`.
 - SSH: `ssh -t {host} -- tmux … new-session -A -s {name} \; set-option -t
   {name} mouse on \; set-option -t {name} status off`. Exit 127 (no remote
   tmux) falls back to plain `ssh` with a banner. Exit 255 or a signal is a

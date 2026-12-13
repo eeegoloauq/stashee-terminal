@@ -365,6 +365,7 @@ fn host_row(
 }
 
 pub(super) fn remove_pane(ctx: &Rc<Ctx>, id: &str) {
+    ctx.muted_panes.borrow_mut().remove(id);
     let removed = {
         let mut views = ctx.views.borrow_mut();
         let Some(index) = views

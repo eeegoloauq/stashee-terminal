@@ -38,11 +38,15 @@ const KEYS: [(&str, &str); 6] = [
     ),
 ];
 
-const COMMANDS: [(&str, &str); 4] = [
+const COMMANDS: [(&str, &str); 5] = [
     ("stashee", "open the app on the last active workflow"),
     ("stashee <name>", "open or create a workflow from any shell"),
     ("stashee list", "print what's stashed"),
     ("stashee config", "every setting, one file, applied live"),
+    (
+        "stashee notify",
+        "send a desktop notification for the current pane",
+    ),
 ];
 
 /// The keys and commands blocks of `stashee help`.
@@ -177,6 +181,54 @@ fn render(workflows: &[Workflow]) -> String {
             format!("{:<width$}  {panes} {noun}\n", wf.name)
         })
         .collect()
+}
+
+/// `stashee notify [--title TITLE] [MESSAGE…]`: send an explicit
+/// notification to the running app's notify socket, attributed to the
+/// current pane (resolved via tmux session name or `STASHEE_PANE_ID`).
+pub fn notify(title: Option<&str>, body: &str) -> glib::ExitCode {
+    let Some(pane_id) = current_pane_id() else {
+        eprintln!("stashee: notify must be run inside a stashee pane");
+        return glib::ExitCode::FAILURE;
+    };
+    let title = title.unwrap_or_default().replace('\0', "");
+    let body = body.replace('\0', "");
+    let frame = format!("{pane_id}\0notify\0{title}\0{body}");
+    match std::os::unix::net::UnixStream::connect(paths::notify_socket()) {
+        Ok(mut stream) => {
+            use std::io::Write;
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            if let Err(err) = stream.write_all(frame.as_bytes()) {
+                eprintln!("stashee: failed to send notification: {err}");
+                return glib::ExitCode::FAILURE;
+            }
+            glib::ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("stashee: cannot reach running app ({err})");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Resolve the current pane id from tmux's `#{session_name}` (stashed
+/// panes) or `STASHEE_PANE_ID` (plain panes).
+fn current_pane_id() -> Option<String> {
+    if std::env::var_os("TMUX").is_some()
+        && let Ok(out) = Command::new("tmux")
+            .args(["display-message", "-p", "#{session_name}"])
+            .output()
+        && out.status.success()
+    {
+        let session = String::from_utf8_lossy(&out.stdout);
+        if let Some((_, id)) = tmux::parse_session_name(session.trim()) {
+            return Some(id.to_owned());
+        }
+    }
+    std::env::var("STASHEE_PANE_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Live sessions on our socket; an unreachable or not-yet-started tmux

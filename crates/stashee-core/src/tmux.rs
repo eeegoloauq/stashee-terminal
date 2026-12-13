@@ -63,12 +63,12 @@ fn socket_argv(args: &[&str]) -> Vec<String> {
 
 /// argv to create-or-attach a stashed local pane.
 ///
-/// `set-clipboard on` is in the bundled conf, but server options are
-/// read once at server start — a server left running by an older build
-/// predates the setting. Inject it at attach, exactly like the SSH
-/// attach does (`;` is tmux's command separator; no shell involved
-/// here, so it needs no escaping). `set` alone cannot start a server,
-/// hence the explicit `start-server`.
+/// Server options and keybindings in the bundled conf are only read on
+/// server start — a server left running across upgrades would stay on
+/// old bindings forever. Re-sourcing the idempotent conf on attach keeps
+/// running servers current (`;` is tmux's command separator; no shell
+/// involved here, so it needs no escaping). `source-file` alone cannot
+/// start a server, hence the explicit `start-server`.
 ///
 /// `run` (a workflow-template command) rides on `new-session`, which
 /// executes it only when the call actually creates the session —
@@ -80,15 +80,14 @@ pub fn attach_local_argv(
     dir: &Path,
     run: Option<&str>,
 ) -> Vec<String> {
+    let conf = tmux_conf.display().to_string();
     let mut argv = socket_argv(&[
         "-f",
-        &tmux_conf.display().to_string(),
+        &conf,
         "start-server",
         ";",
-        "set",
-        "-s",
-        "set-clipboard",
-        "on",
+        "source-file",
+        &conf,
         ";",
         "new-session",
         "-A",
@@ -220,6 +219,97 @@ pub fn parse_pane_dirs(output: &str) -> HashMap<String, PathBuf> {
     dirs
 }
 
+/// Scrollback geometry of one tmux pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollInfo {
+    /// Total lines above the visible viewport.
+    pub history_size: u64,
+    /// Lines scrolled up from the bottom (`0` when at the live bottom).
+    pub scroll_position: u64,
+    /// Visible rows in the pane.
+    pub pane_height: u64,
+    /// True when an alternate-screen app (`vim`, `htop`, `agy`) owns the pane.
+    pub alternate_on: bool,
+    /// True when tmux copy-mode is active.
+    pub in_mode: bool,
+}
+
+/// argv querying a local session's scrollback geometry.
+#[must_use]
+pub fn scroll_info_argv(session: &str) -> Vec<String> {
+    socket_argv(&[
+        "display-message",
+        "-p",
+        "-t",
+        session,
+        "#{history_size}\t#{scroll_position}\t#{pane_height}\t#{alternate_on}\t#{pane_in_mode}",
+    ])
+}
+
+/// Parse [`scroll_info_argv`] output.
+#[must_use]
+pub fn parse_scroll_info(output: &str) -> Option<ScrollInfo> {
+    let line = output.lines().next()?;
+    let mut parts = line.split('\t');
+    let history_size = parts.next()?.trim().parse().ok()?;
+    let scroll_position = parts.next()?.trim().parse().unwrap_or(0);
+    let pane_height = parts.next()?.trim().parse().ok()?;
+    let alternate_on = parts.next()?.trim() == "1";
+    let in_mode = parts.next()?.trim() == "1";
+    Some(ScrollInfo {
+        history_size,
+        scroll_position,
+        pane_height,
+        alternate_on,
+        in_mode,
+    })
+}
+
+/// argv to scroll a local tmux pane to `lines_from_bottom` above the live
+/// bottom (`0` exits copy-mode and returns to live output).
+#[must_use]
+pub fn scroll_to_argv(session: &str, lines_from_bottom: u64) -> Vec<String> {
+    if lines_from_bottom == 0 {
+        socket_argv(&["send-keys", "-t", session, "-X", "cancel"])
+    } else {
+        let line = lines_from_bottom.to_string();
+        socket_argv(&[
+            "copy-mode",
+            "-t",
+            session,
+            ";",
+            "send-keys",
+            "-t",
+            session,
+            "-X",
+            "goto-line",
+            &line,
+        ])
+    }
+}
+
+/// argv to capture the visible contents of a local session's active pane.
+#[must_use]
+pub fn capture_pane_argv(session: &str) -> Vec<String> {
+    socket_argv(&["capture-pane", "-p", "-t", session])
+}
+
+/// Extract the last non-empty visible line from `capture-pane -p` output,
+/// truncated to `max_chars` for notification bodies.
+#[must_use]
+pub fn last_non_empty_line(output: &str, max_chars: usize) -> Option<String> {
+    let line = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let mut out: String = line.chars().take(max_chars).collect();
+    if line.chars().count() > max_chars {
+        out.push('…');
+    }
+    Some(out)
+}
+
 /// Our sessions from [`list_sessions_argv`] output; foreign lines are
 /// ignored (power users may create sessions on our socket by hand).
 #[must_use]
@@ -306,10 +396,8 @@ mod tests {
                 "/usr/share/stashee/tmux.conf",
                 "start-server",
                 ";",
-                "set",
-                "-s",
-                "set-clipboard",
-                "on",
+                "source-file",
+                "/usr/share/stashee/tmux.conf",
                 ";",
                 "new-session",
                 "-A",
@@ -422,5 +510,78 @@ mod tests {
     fn malformed_pane_dir_lines_are_ignored() {
         let output = "stashee-work-abc123\t11\nno tabs at all\nstashee-x-y\t11\t\n";
         assert!(parse_pane_dirs(output).is_empty());
+    }
+
+    #[test]
+    fn scroll_info_parses_live_and_copy_mode() {
+        assert_eq!(
+            parse_scroll_info("120\t\t30\t0\t0\n"),
+            Some(ScrollInfo {
+                history_size: 120,
+                scroll_position: 0,
+                pane_height: 30,
+                alternate_on: false,
+                in_mode: false,
+            })
+        );
+        assert_eq!(
+            parse_scroll_info("120\t45\t30\t0\t1\n"),
+            Some(ScrollInfo {
+                history_size: 120,
+                scroll_position: 45,
+                pane_height: 30,
+                alternate_on: false,
+                in_mode: true,
+            })
+        );
+        assert_eq!(parse_scroll_info("bad"), None);
+    }
+
+    #[test]
+    fn scroll_to_argv_cancels_at_bottom_and_jumps_above() {
+        assert_eq!(
+            scroll_to_argv("stashee-dev-ab12", 0),
+            [
+                "tmux",
+                "-L",
+                "stashee",
+                "send-keys",
+                "-t",
+                "stashee-dev-ab12",
+                "-X",
+                "cancel",
+            ]
+        );
+        assert_eq!(
+            scroll_to_argv("stashee-dev-ab12", 42),
+            [
+                "tmux",
+                "-L",
+                "stashee",
+                "copy-mode",
+                "-t",
+                "stashee-dev-ab12",
+                ";",
+                "send-keys",
+                "-t",
+                "stashee-dev-ab12",
+                "-X",
+                "goto-line",
+                "42",
+            ]
+        );
+    }
+
+    #[test]
+    fn last_non_empty_line_trims_and_truncates() {
+        assert_eq!(
+            last_non_empty_line("hello\n  world  \n\n   \n", 80).as_deref(),
+            Some("world")
+        );
+        assert_eq!(
+            last_non_empty_line("abcdefghij", 5).as_deref(),
+            Some("abcde…")
+        );
+        assert_eq!(last_non_empty_line("  \n\t\n", 80), None);
     }
 }
