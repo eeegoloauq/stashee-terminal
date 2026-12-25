@@ -1,51 +1,28 @@
 # stashee-terminal
 
-Stashee is a native Linux terminal for people who keep related shells in named,
-tiled workflows. tmux owns persistent sessions: closing the app leaves stashed
-shells running, and reopening restores them. How it works:
-[docs/internals.md](docs/internals.md). Product behavior: `docs/SPEC.md` where
-that local doc is available.
-
-## Decisions and gotchas
-
-- Use Rust, GTK4, libadwaita and VTE; `stashee-core` stays independent of UI
-  toolkits. Do not add Electron, Tauri, webviews or terminal emulation.
-- Stashing is enabled per workflow by default; `stash = false` uses plain
-  shells. Live tmux sessions are the source of truth for local stashed panes;
-  saved state supplies ordering and SSH targets.
-- Fedora and GNOME/Wayland are the primary desktop target. Voice input is
-  already present as an experimental, opt-in feature.
-- `stashee` is the binary. tmux is required at runtime.
-- `docs/SPEC.md` and `docs/ARCHITECTURE.md` are local symlinks into private
-  notes, absent from other clones. `docs/internals.md` is the tracked
-  architecture doc; update it when behavior or structure changes.
+Native Linux terminal (Rust, GTK4, libadwaita, VTE) keeping related shells in named, tiled workflows. tmux owns persistent sessions. Internals: [docs/internals.md](docs/internals.md).
 
 ## Commands
 
 ```sh
 cargo run -p stashee
 cargo build --workspace
-just check                      # fmt check, Clippy, tests
-just install                    # release build and user-level install
+just check      # cargo fmt --all --check, clippy -D warnings, cargo test --workspace
+just install    # release build and user-level install
 ```
 
-All four must pass before a change is done. No `unwrap()`/`expect()` outside
-tests; errors surface as a toast or a `tracing` log, never dropped. Feature bar:
-if the app would feel complete without it, don't build it.
+All four must pass before finishing. No `unwrap()`/`expect()` outside tests; surface errors via toast or `tracing` log.
 
-Equivalent checks: `cargo fmt --all --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, and
-`cargo test --workspace`.
+## Gotchas
 
-## Release and rollback
+- `stashee-core` stays UI-toolkit-independent. No Electron, Tauri, webviews, or custom terminal emulation.
+- Binary is `stashee`; tmux is required at runtime. Fedora + GNOME/Wayland is the primary target.
+- Stashing is on per workflow by default (`stash = false` for plain shells). Live tmux sessions are source of truth for local stashed panes; saved state holds ordering and SSH targets.
+- Voice input is experimental and opt-in.
+- `docs/SPEC.md` and `docs/ARCHITECTURE.md` are local private symlinks absent from other clones; update tracked `docs/internals.md` on structural/behavior changes.
 
-`just release VERSION NOTES.md` runs checks, updates versions, commits and
-creates an annotated `v*` tag; pushing the commit and tag is a separate step.
-The tag triggers GitHub package/release builds and AUR publication, followed
-by Forgejo republication. There is no automated rollback or post-release
-health check. For a bad release, stop distributing its artifacts, restore the
-last known good package for users, then publish a corrected version and verify
-the installed app starts and reconnects to stashed shells. Do not reuse a
-published tag.
+## Release & Rollback
 
-Planned larger work: `ROADMAP.md`.
+`just release VERSION NOTES.md` runs checks, bumps versions, commits, and creates an annotated `v*` tag; push commit and tag separately. Pushing the tag triggers GitHub packages/releases, AUR, and Forgejo republication. No automated rollback or post-release health check: pull bad artifacts, restore last known good package, publish a fixed version (never reuse a tag).
+
+Planned work: `ROADMAP.md`.
