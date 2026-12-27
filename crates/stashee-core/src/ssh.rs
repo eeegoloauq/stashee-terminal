@@ -33,17 +33,22 @@ fn with_opts(opts: &[&str], rest: &[&str]) -> Vec<String> {
 
 /// argv to create-or-attach a stashed SSH pane.
 ///
-/// Besides attaching, the sequence turns `set-clipboard` on so that
-/// applications inside the remote tmux can copy via OSC 52 (the local
-/// proxy picks it up — see the frontend), then enables mouse handling
-/// on this session only. The remote uses the user's default tmux socket,
-/// so `mouse` must not be changed globally; targeting our session keeps
-/// the rest of their tmux untouched while matching local-pane scroll and
-/// selection behavior. `\;` survives the remote shell as tmux's command
-/// separator. Two constraints shape this:
-/// a failed command aborts the whole sequence, so only options every
-/// tmux version knows may appear; and `set` alone cannot start a
-/// server, hence the explicit `start-server`.
+/// Besides attaching, the sequence turns `set-clipboard` on and advertises
+/// the outer terminal's `clipboard` feature (version-gated tmux >= 3.2,
+/// set *before* `new-session` so the attaching client picks it up; fixed
+/// index keeps reattaches idempotent) so remote tmux and apps inside it
+/// emit OSC 52 copies (the local proxy picks them up — see the frontend).
+/// After attaching, it enables mouse handling, hides the status bar, and
+/// version-gates `allow-passthrough on` (tmux >= 3.3, for OSC 9/99/777
+/// notifications and DCS-wrapped OSC 52 copies) and `pane-scrollbars on`
+/// (tmux >= 3.6) on this session only. The remote uses the user's default
+/// tmux socket, so session options must not be changed globally; targeting
+/// our session keeps the rest of their tmux untouched while matching
+/// local-pane scroll and selection behavior. `\;` survives the remote
+/// shell as tmux's command separator. Two constraints shape this: a failed
+/// command aborts the whole sequence, so newer options are gated via
+/// `if-shell -F`; and `set` alone cannot start a server, hence the
+/// explicit `start-server`.
 ///
 /// `cwd` and `run` come from workflow templates and ride on
 /// `new-session`, which applies them only when the call creates the
@@ -58,6 +63,8 @@ pub fn attach_remote_argv(
     cwd: Option<&str>,
     run: Option<&str>,
 ) -> Vec<String> {
+    let clipboard_feature_cmd =
+        crate::tmux::shell_quote("set-option -s terminal-features[98] *:clipboard");
     let mut argv = with_opts(
         &PANE_OPTS,
         &[
@@ -72,6 +79,11 @@ pub fn attach_remote_argv(
             "set-clipboard",
             "on",
             "\\;",
+            "if-shell",
+            "-F",
+            "'#{>=:#{version},3.2}'",
+            &clipboard_feature_cmd,
+            "\\;",
             "new-session",
             "-A",
             "-s",
@@ -85,6 +97,8 @@ pub fn attach_remote_argv(
     if let Some(run) = run {
         argv.push(crate::tmux::shell_quote(&crate::tmux::run_then_shell(run)));
     }
+    let passthrough_cmd =
+        crate::tmux::shell_quote(&format!("set-option -t {session} allow-passthrough on"));
     let scrollbars_cmd =
         crate::tmux::shell_quote(&format!("set-option -t {session} pane-scrollbars on"));
     argv.extend([
@@ -100,6 +114,11 @@ pub fn attach_remote_argv(
         session.to_owned(),
         "status".to_owned(),
         "off".to_owned(),
+        "\\;".to_owned(),
+        "if-shell".to_owned(),
+        "-F".to_owned(),
+        "'#{>=:#{version},3.3}'".to_owned(),
+        passthrough_cmd,
         "\\;".to_owned(),
         "if-shell".to_owned(),
         "-F".to_owned(),
@@ -346,6 +365,11 @@ mod tests {
                 "set-clipboard",
                 "on",
                 "\\;",
+                "if-shell",
+                "-F",
+                "'#{>=:#{version},3.2}'",
+                "'set-option -s terminal-features[98] *:clipboard'",
+                "\\;",
                 "new-session",
                 "-A",
                 "-s",
@@ -362,6 +386,11 @@ mod tests {
                 "stashee-srv-abc123",
                 "status",
                 "off",
+                "\\;",
+                "if-shell",
+                "-F",
+                "'#{>=:#{version},3.3}'",
+                "'set-option -t stashee-srv-abc123 allow-passthrough on'",
                 "\\;",
                 "if-shell",
                 "-F",
@@ -382,7 +411,7 @@ mod tests {
         let tail: Vec<&str> = argv
             .iter()
             .rev()
-            .take(21)
+            .take(26)
             .rev()
             .map(String::as_str)
             .collect();
@@ -405,6 +434,11 @@ mod tests {
                 "stashee-myproj-abc123",
                 "status",
                 "off",
+                "\\;",
+                "if-shell",
+                "-F",
+                "'#{>=:#{version},3.3}'",
+                "'set-option -t stashee-myproj-abc123 allow-passthrough on'",
                 "\\;",
                 "if-shell",
                 "-F",
@@ -437,6 +471,22 @@ mod tests {
                 "off",
             ]
         }));
+        assert!(argv.windows(5).any(|args| {
+            args == [
+                "\\;",
+                "if-shell",
+                "-F",
+                "'#{>=:#{version},3.3}'",
+                "'set-option -t stashee-work-abc123 allow-passthrough on'",
+            ]
+        }));
+        // terminal-features must run before new-session so the attaching
+        // client receives the clipboard capability.
+        let feat_pos = argv
+            .iter()
+            .position(|arg| arg == "'set-option -s terminal-features[98] *:clipboard'");
+        let new_sess_pos = argv.iter().position(|arg| arg == "new-session");
+        assert!(feat_pos.is_some() && new_sess_pos.is_some() && feat_pos < new_sess_pos);
         assert!(!argv.iter().any(|arg| arg == "-g"));
     }
 

@@ -1,13 +1,15 @@
-//! OSC 52 extraction from a terminal byte stream.
+//! OSC 52 / 9 / 99 / 777 extraction from a terminal byte stream.
 //!
 //! OSC 52 is the escape sequence applications (and tmux) use to copy
 //! text into the terminal's clipboard. Every major terminal engine
-//! implements it except VTE, which refuses on principle — so the SSH
-//! pane proxy scans the child's output with [`Scanner`] and lifts
-//! copies out itself. The stream is only observed, never modified:
+//! implements it except VTE, which refuses on principle — so the pane
+//! proxy scans the child's output with [`Scanner`] and lifts copies and
+//! notifications out itself. The stream is only observed, never modified:
 //! rendering can not be corrupted by a scanner bug.
 //!
-//! Grammar: `ESC ] 52 ; <targets> ; <base64-text> (BEL | ESC \)`.
+//! Grammar:
+//! - Plain OSC: `ESC ] <code> ; ... (BEL | ESC \)`.
+//! - tmux DCS passthrough: `ESC P tmux; <inner with doubled ESC> ESC \`.
 
 /// Longer payloads are runaway sequences, not copies (tmux sends at
 /// most a few hundred kilobytes); collection is abandoned past this.
@@ -23,6 +25,9 @@ const MAX_PARAM: usize = 8;
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
+const TMUX_DCS_PREFIX: &[u8] = b"tmux;";
 
 /// Events lifted out of a pane's output byte stream by [`Scanner`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +48,22 @@ enum NotifyKind {
     Osc99,
     /// `OSC 777 ; notify ; <title> ; <body>` (rxvt / VTE).
     Osc777,
+}
+
+/// Outer DCS-passthrough layer so `ESC P tmux; ... ESC \` wrappers
+/// (emitted by TUIs targeting `$TMUX` or forwarded through nested tmux)
+/// unwrap cleanly into the OSC state machine below.
+enum DcsState {
+    /// Ordinary stream outside DCS.
+    None,
+    /// Buffered `ESC` in ordinary stream while checking for `P`.
+    Esc,
+    /// Saw `ESC P`; matching `TMUX_DCS_PREFIX` (`tmux;`).
+    Prefix(usize),
+    /// Inside `ESC P tmux;`: unescaping doubled `ESC` until `ESC \`.
+    TmuxBody { esc: bool },
+    /// Inside a non-tmux DCS (e.g. Sixel, XTGETTCAP): skip until `ESC \`.
+    Other { esc: bool },
 }
 
 enum State {
@@ -68,12 +89,14 @@ enum State {
 
 /// Incremental scanner; sequences may span any chunk boundary.
 pub struct Scanner {
+    dcs: DcsState,
     state: State,
 }
 
 impl Default for Scanner {
     fn default() -> Self {
         Self {
+            dcs: DcsState::None,
             state: State::Ground,
         }
     }
@@ -95,124 +118,194 @@ impl Scanner {
 
     /// Feed the next chunk of terminal output; returns every complete
     /// OSC 52 copy, desktop notification (OSC 9 / 99 / 777), and
-    /// standalone BEL it contained.
+    /// standalone BEL it contained, including sequences wrapped in
+    /// tmux DCS passthrough (`ESC P tmux; ... ESC \`).
     pub fn feed_events(&mut self, chunk: &[u8]) -> Vec<Event> {
         let mut events = Vec::new();
         for &byte in chunk {
-            self.state = match std::mem::replace(&mut self.state, State::Ground) {
-                State::Ground => match byte {
-                    ESC => State::Escape,
-                    BEL => {
-                        events.push(Event::Bell);
-                        State::Ground
+            self.dcs = match std::mem::replace(&mut self.dcs, DcsState::None) {
+                DcsState::None => {
+                    if byte == ESC {
+                        DcsState::Esc
+                    } else {
+                        self.feed_osc(byte, &mut events);
+                        DcsState::None
                     }
-                    _ => State::Ground,
-                },
-                State::Escape => match byte {
-                    b']' => State::Param(Vec::new()),
-                    ESC => State::Escape,
-                    _ => State::Ground,
-                },
-                State::Param(mut param) => match byte {
-                    b';' if param == b"52" => State::Targets,
-                    b';' if param == b"9" => State::Notify {
-                        kind: NotifyKind::Osc9,
-                        data: Vec::new(),
-                        esc: false,
-                    },
-                    b';' if param == b"99" => State::Notify {
-                        kind: NotifyKind::Osc99,
-                        data: Vec::new(),
-                        esc: false,
-                    },
-                    b';' if param == b"777" => State::Notify {
-                        kind: NotifyKind::Osc777,
-                        data: Vec::new(),
-                        esc: false,
-                    },
-                    b';' => State::Skip { esc: false },
-                    BEL => State::Ground,
-                    ESC => State::Skip { esc: true },
-                    _ if param.len() >= MAX_PARAM => State::Skip { esc: false },
+                }
+                DcsState::Esc => match byte {
+                    b'P' if matches!(self.state, State::Ground) => DcsState::Prefix(0),
+                    ESC => {
+                        self.feed_osc(ESC, &mut events);
+                        DcsState::Esc
+                    }
                     _ => {
-                        param.push(byte);
-                        State::Param(param)
+                        self.feed_osc(ESC, &mut events);
+                        self.feed_osc(byte, &mut events);
+                        DcsState::None
                     }
                 },
-                State::Targets => match byte {
-                    b';' => State::Payload {
-                        data: Vec::new(),
-                        esc: false,
-                    },
-                    BEL => State::Ground,
-                    ESC => State::Skip { esc: true },
-                    _ => State::Targets,
+                DcsState::Prefix(matched) => match byte {
+                    CAN | SUB => DcsState::None,
+                    _ if byte == TMUX_DCS_PREFIX[matched] => {
+                        if matched + 1 == TMUX_DCS_PREFIX.len() {
+                            DcsState::TmuxBody { esc: false }
+                        } else {
+                            DcsState::Prefix(matched + 1)
+                        }
+                    }
+                    ESC => DcsState::Other { esc: true },
+                    _ => DcsState::Other { esc: false },
                 },
-                State::Payload { mut data, esc } => match (esc, byte) {
-                    (true, b'\\') => {
-                        if let Some(text) = complete(&data) {
-                            events.push(Event::Copy(text));
-                        }
-                        State::Ground
+                DcsState::TmuxBody { esc } => match (esc, byte) {
+                    (_, CAN | SUB) => {
+                        self.state = State::Ground;
+                        DcsState::None
                     }
-                    // ESC followed by anything else: malformed, drop it
-                    (true, _) => State::Ground,
-                    (false, BEL) => {
-                        if let Some(text) = complete(&data) {
-                            events.push(Event::Copy(text));
-                        }
-                        State::Ground
-                    }
-                    (false, ESC) => State::Payload { data, esc: true },
-                    (false, _) if data.len() >= MAX_PAYLOAD => State::Skip { esc: false },
+                    (false, ESC) => DcsState::TmuxBody { esc: true },
                     (false, _) => {
-                        data.push(byte);
-                        State::Payload { data, esc: false }
+                        self.feed_osc(byte, &mut events);
+                        DcsState::TmuxBody { esc: false }
                     }
-                },
-                State::Notify {
-                    kind,
-                    mut data,
-                    esc,
-                } => match (esc, byte) {
+                    // Doubled ESC inside tmux passthrough represents a single inner ESC.
+                    (true, ESC) => {
+                        self.feed_osc(ESC, &mut events);
+                        DcsState::TmuxBody { esc: false }
+                    }
+                    // Unescaped `ESC \` terminates the outer DCS passthrough.
                     (true, b'\\') => {
-                        if let Some(event) = complete_notify(kind, &data) {
-                            events.push(event);
-                        }
-                        State::Ground
+                        self.state = State::Ground;
+                        DcsState::None
                     }
-                    (true, _) => State::Ground,
-                    (false, BEL) => {
-                        if let Some(event) = complete_notify(kind, &data) {
-                            events.push(event);
-                        }
-                        State::Ground
-                    }
-                    (false, ESC) => State::Notify {
-                        kind,
-                        data,
-                        esc: true,
-                    },
-                    (false, _) if data.len() >= MAX_NOTIFY => State::Skip { esc: false },
-                    (false, _) => {
-                        data.push(byte);
-                        State::Notify {
-                            kind,
-                            data,
-                            esc: false,
-                        }
+                    // Lenient fallback if a tool forgot to double an inner ESC.
+                    (true, _) => {
+                        self.feed_osc(ESC, &mut events);
+                        self.feed_osc(byte, &mut events);
+                        DcsState::TmuxBody { esc: false }
                     }
                 },
-                State::Skip { esc } => match (esc, byte) {
-                    (true, b'\\') => State::Ground,
-                    (true, _) => State::Skip { esc: false },
-                    (false, BEL) => State::Ground,
-                    (false, ESC) => State::Skip { esc: true },
-                    (false, _) => State::Skip { esc: false },
+                DcsState::Other { esc } => match (esc, byte) {
+                    (_, CAN | SUB) | (true, b'\\') => DcsState::None,
+                    (_, ESC) => DcsState::Other { esc: true },
+                    _ => DcsState::Other { esc: false },
                 },
             };
         }
         events
+    }
+
+    fn feed_osc(&mut self, byte: u8, events: &mut Vec<Event>) {
+        self.state = match std::mem::replace(&mut self.state, State::Ground) {
+            State::Ground => match byte {
+                ESC => State::Escape,
+                BEL => {
+                    events.push(Event::Bell);
+                    State::Ground
+                }
+                _ => State::Ground,
+            },
+            State::Escape => match byte {
+                b']' => State::Param(Vec::new()),
+                ESC => State::Escape,
+                _ => State::Ground,
+            },
+            State::Param(mut param) => match byte {
+                b';' if param == b"52" => State::Targets,
+                b';' if param == b"9" => State::Notify {
+                    kind: NotifyKind::Osc9,
+                    data: Vec::new(),
+                    esc: false,
+                },
+                b';' if param == b"99" => State::Notify {
+                    kind: NotifyKind::Osc99,
+                    data: Vec::new(),
+                    esc: false,
+                },
+                b';' if param == b"777" => State::Notify {
+                    kind: NotifyKind::Osc777,
+                    data: Vec::new(),
+                    esc: false,
+                },
+                b';' => State::Skip { esc: false },
+                BEL => State::Ground,
+                ESC => State::Skip { esc: true },
+                _ if param.len() >= MAX_PARAM => State::Skip { esc: false },
+                _ => {
+                    param.push(byte);
+                    State::Param(param)
+                }
+            },
+            State::Targets => match byte {
+                b';' => State::Payload {
+                    data: Vec::new(),
+                    esc: false,
+                },
+                BEL => State::Ground,
+                ESC => State::Skip { esc: true },
+                _ => State::Targets,
+            },
+            State::Payload { mut data, esc } => match (esc, byte) {
+                (true, b'\\') => {
+                    if let Some(text) = complete(&data) {
+                        events.push(Event::Copy(text));
+                    }
+                    State::Ground
+                }
+                // ESC followed by anything else: malformed, drop it
+                (true, _) => State::Ground,
+                (false, BEL) => {
+                    if let Some(text) = complete(&data) {
+                        events.push(Event::Copy(text));
+                    }
+                    State::Ground
+                }
+                (false, ESC) => State::Payload { data, esc: true },
+                (false, _) if data.len() >= MAX_PAYLOAD => State::Skip { esc: false },
+                (false, _) => {
+                    data.push(byte);
+                    State::Payload { data, esc: false }
+                }
+            },
+            State::Notify {
+                kind,
+                mut data,
+                esc,
+            } => match (esc, byte) {
+                (true, b'\\') => {
+                    if let Some(event) = complete_notify(kind, &data) {
+                        events.push(event);
+                    }
+                    State::Ground
+                }
+                (true, _) => State::Ground,
+                (false, BEL) => {
+                    if let Some(event) = complete_notify(kind, &data) {
+                        events.push(event);
+                    }
+                    State::Ground
+                }
+                (false, ESC) => State::Notify {
+                    kind,
+                    data,
+                    esc: true,
+                },
+                (false, _) if data.len() >= MAX_NOTIFY => State::Skip { esc: false },
+                (false, _) => {
+                    data.push(byte);
+                    State::Notify {
+                        kind,
+                        data,
+                        esc: false,
+                    }
+                }
+            },
+            State::Skip { esc } => match (esc, byte) {
+                (true, b'\\') => State::Ground,
+                (true, _) => State::Skip { esc: false },
+                (false, BEL) => State::Ground,
+                (false, ESC) => State::Skip { esc: true },
+                (false, _) => State::Skip { esc: false },
+            },
+        };
     }
 }
 
@@ -350,6 +443,70 @@ mod tests {
     fn byte_at_a_time_feeding_works() {
         let stream: Vec<&[u8]> = b"\x1b]52;c;aGVsbG8=\x1b\\".chunks(1).collect();
         assert_eq!(feed_all(&stream), [b"hello".to_vec()]);
+    }
+
+    #[test]
+    fn dcs_wrapped_osc52_bel_and_st_are_unwrapped() {
+        let bel = b"\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\";
+        assert_eq!(feed_all(&[bel]), [b"hello".to_vec()]);
+
+        let st = b"\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x1b\x1b\\\x1b\\";
+        assert_eq!(feed_all(&[st]), [b"hello".to_vec()]);
+
+        // Survives every 2-chunk split and 1-byte feeding.
+        for split in 0..st.len() {
+            let (a, b) = st.split_at(split);
+            assert_eq!(feed_all(&[a, b]), [b"hello".to_vec()], "split at {split}");
+        }
+        let bytes: Vec<&[u8]> = st.chunks(1).collect();
+        assert_eq!(feed_all(&bytes), [b"hello".to_vec()]);
+
+        // Scanner returns to normal ground state for subsequent plain copies.
+        assert_eq!(
+            feed_all(&[st, b" plain \x1b]52;c;YQ==\x07"]),
+            [b"hello".to_vec(), b"a".to_vec()]
+        );
+    }
+
+    #[test]
+    fn dcs_wrapped_notifications_are_unwrapped() {
+        let mut scanner = Scanner::default();
+        assert_eq!(
+            scanner.feed_events(b"\x1bPtmux;\x1b\x1b]9;Remote done\x1b\x1b\\\x1b\\"),
+            [Event::Notify {
+                title: None,
+                body: "Remote done".to_owned(),
+            }]
+        );
+        assert_eq!(
+            scanner.feed_events(b"\x1bPtmux;\x1b\x1b]99;;Build ok\x1b\x1b\\\x1b\\"),
+            [Event::Notify {
+                title: None,
+                body: "Build ok".to_owned(),
+            }]
+        );
+        assert_eq!(
+            scanner.feed_events(b"\x1bPtmux;\x1b\x1b]777;notify;Codex;Ready\x07\x1b\\"),
+            [Event::Notify {
+                title: Some("Codex".to_owned()),
+                body: "Ready".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn non_tmux_dcs_is_ignored_without_false_bells() {
+        let mut scanner = Scanner::default();
+        // Sixel / XTGETTCAP / empty DCS with a stray BEL inside must not fire Bell.
+        assert!(
+            scanner
+                .feed_events(b"\x1bP+q544e\x07\x1b\\\x1bP\x1b\\")
+                .is_empty()
+        );
+        assert_eq!(
+            scanner.feed_events(b"\x1b]52;c;aGVsbG8=\x07"),
+            [Event::Copy(b"hello".to_vec())]
+        );
     }
 
     #[test]
