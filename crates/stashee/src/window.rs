@@ -973,9 +973,10 @@ fn sync_header_subtitle(ctx: &Rc<Ctx>) {
     ctx.title.set_subtitle(&subtitle);
 }
 
-/// The active workflow's focused pane, or its first when nothing was
-/// focused yet.
-pub(crate) fn focused_terminal(ctx: &Rc<Ctx>) -> Option<vte4::Terminal> {
+/// Run `f` against the active workflow's focused pane (falling back to
+/// its first pane when nothing was focused yet). Drops the `views`
+/// borrow before returning so callers can safely run widget operations.
+fn with_focused_pane<T>(ctx: &Rc<Ctx>, f: impl FnOnce(&Pane) -> T) -> Option<T> {
     let views = ctx.views.borrow();
     let active = ctx.active.borrow();
     views
@@ -986,27 +987,19 @@ pub(crate) fn focused_terminal(ctx: &Rc<Ctx>) -> Option<vte4::Terminal> {
                 .as_ref()
                 .and_then(|id| view.panes.iter().find(|pane| &pane.id == id))
                 .or_else(|| view.panes.first())
-                .map(|pane| pane.terminal.clone())
         })
+        .map(f)
+}
+
+/// The active workflow's focused pane, or its first when nothing was
+/// focused yet.
+pub(crate) fn focused_terminal(ctx: &Rc<Ctx>) -> Option<vte4::Terminal> {
+    with_focused_pane(ctx, |pane| pane.terminal.clone())
 }
 
 /// Open the in-pane search bar (`Ctrl+Shift+F`) on the focused pane.
 pub(crate) fn open_search(ctx: &Rc<Ctx>) {
-    let search = {
-        let views = ctx.views.borrow();
-        let active = ctx.active.borrow();
-        views
-            .iter()
-            .find(|view| view.name.eq_ignore_ascii_case(&active))
-            .and_then(|view| {
-                view.focused
-                    .as_ref()
-                    .and_then(|id| view.panes.iter().find(|pane| &pane.id == id))
-                    .or_else(|| view.panes.first())
-                    .map(|pane| pane.search.clone())
-            })
-    };
-    if let Some(search) = search {
+    if let Some(search) = with_focused_pane(ctx, |pane| pane.search.clone()) {
         search.open();
     }
 }
@@ -1015,36 +1008,17 @@ pub(crate) fn open_search(ctx: &Rc<Ctx>) {
 /// see pane.rs) and its terminal — for the voice pill and for feeding
 /// the transcript. Same focused-or-first rule as [`focused_terminal`].
 pub(crate) fn focused_pane(ctx: &Rc<Ctx>) -> Option<(gtk::Overlay, vte4::Terminal)> {
-    let views = ctx.views.borrow();
-    let active = ctx.active.borrow();
-    views
-        .iter()
-        .find(|view| view.name.eq_ignore_ascii_case(&active))
-        .and_then(|view| {
-            view.focused
-                .as_ref()
-                .and_then(|id| view.panes.iter().find(|pane| &pane.id == id))
-                .or_else(|| view.panes.first())
-        })
-        .and_then(|pane| {
-            let overlay = pane.root.clone().downcast::<gtk::Overlay>().ok()?;
-            Some((overlay, pane.terminal.clone()))
-        })
+    with_focused_pane(ctx, |pane| {
+        let overlay = pane.root.clone().downcast::<gtk::Overlay>().ok()?;
+        Some((overlay, pane.terminal.clone()))
+    })
+    .flatten()
 }
 
 /// The focused pane's id, wherever `Ctrl+Shift+V` should land — same
 /// focused-or-first rule as [`focused_terminal`].
 pub(crate) fn focused_pane_id(ctx: &Rc<Ctx>) -> Option<String> {
-    let views = ctx.views.borrow();
-    let active = ctx.active.borrow();
-    views
-        .iter()
-        .find(|view| view.name.eq_ignore_ascii_case(&active))
-        .and_then(|view| {
-            view.focused
-                .clone()
-                .or_else(|| view.panes.first().map(|pane| pane.id.clone()))
-        })
+    with_focused_pane(ctx, |pane| pane.id.clone())
 }
 
 /// A pane's terminal and, for SSH panes, its host — for typing file
