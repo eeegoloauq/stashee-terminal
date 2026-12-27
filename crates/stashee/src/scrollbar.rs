@@ -10,6 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use gtk4 as gtk;
@@ -92,6 +93,7 @@ fn attach_tmux(root: &gtk::Overlay, session: &Rc<RefCell<String>>) {
     let wheel_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let pending_line: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let drag_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let scroll_worker: Rc<RefCell<Option<ScrollWorker>>> = Rc::new(RefCell::new(None));
 
     let refresh: Rc<dyn Fn()> = {
         let session = session.clone();
@@ -163,13 +165,16 @@ fn attach_tmux(root: &gtk::Overlay, session: &Rc<RefCell<String>>) {
 
     // User dragged or clicked the scrollbar track: translate the GTK
     // adjustment value (0 = top, history_size = bottom) into tmux's
-    // lines-from-bottom coordinate and send it coalesced off-thread.
+    // lines-from-bottom coordinate and hand it to a single serialized
+    // worker holding a latest-target slot so `tmux goto-line` commands
+    // never race or complete out of order.
     {
         let session = session.clone();
         let syncing = syncing.clone();
         let last_info = last_info.clone();
         let pending_line = pending_line.clone();
         let drag_timer = drag_timer.clone();
+        let scroll_worker = scroll_worker.clone();
         let root_weak = root.downgrade();
         adj.connect_value_changed(move |adj| {
             if syncing.get() {
@@ -195,6 +200,7 @@ fn attach_tmux(root: &gtk::Overlay, session: &Rc<RefCell<String>>) {
             let session = session.clone();
             let pending_line = pending_line.clone();
             let drag_timer_slot = drag_timer.clone();
+            let scroll_worker = scroll_worker.clone();
             let root_weak = root_weak.clone();
             let id = glib::timeout_add_local_once(DRAG_SEND_INTERVAL, move || {
                 drag_timer_slot.borrow_mut().take();
@@ -203,11 +209,88 @@ fn attach_tmux(root: &gtk::Overlay, session: &Rc<RefCell<String>>) {
                 }
                 if let Some(line) = pending_line.take() {
                     let session_name = session.borrow().clone();
-                    std::thread::spawn(move || send_scroll_to(&session_name, line));
+                    scroll_worker
+                        .borrow_mut()
+                        .get_or_insert_with(ScrollWorker::new)
+                        .send(session_name, line);
                 }
             });
             *drag_timer.borrow_mut() = Some(id);
         });
+    }
+}
+
+struct ScrollTarget {
+    pending: Option<(String, u64)>,
+    closed: bool,
+}
+
+/// Single serialized worker executing `tmux goto-line` commands from a
+/// latest-target slot. Coalesces rapid drag ticks while a command is in
+/// flight and guarantees strict in-order execution.
+struct ScrollWorker {
+    state: Arc<(Mutex<ScrollTarget>, Condvar)>,
+}
+
+impl ScrollWorker {
+    fn new() -> Self {
+        Self::with_runner(send_scroll_to)
+    }
+
+    fn with_runner<F>(runner: F) -> Self
+    where
+        F: Fn(&str, u64) + Send + 'static,
+    {
+        let state = Arc::new((
+            Mutex::new(ScrollTarget {
+                pending: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            loop {
+                let next = {
+                    let Ok(mut guard) = lock.lock() else {
+                        break;
+                    };
+                    while guard.pending.is_none() && !guard.closed {
+                        guard = match cvar.wait(guard) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.closed {
+                        break;
+                    }
+                    guard.pending.take()
+                };
+                if let Some((session, line)) = next {
+                    runner(&session, line);
+                }
+            }
+        });
+        Self { state }
+    }
+
+    fn send(&self, session: String, lines_from_bottom: u64) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some((session, lines_from_bottom));
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for ScrollWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            cvar.notify_one();
+        }
     }
 }
 
@@ -248,4 +331,46 @@ fn query_scroll_info(session: &str) -> Option<ScrollInfo> {
 fn send_scroll_to(session: &str, lines_from_bottom: u64) {
     let argv = tmux::scroll_to_argv(session, lines_from_bottom);
     let _ = Command::new(&argv[0]).args(&argv[1..]).status();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn worker_serializes_and_coalesces_to_latest_target() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let worker = ScrollWorker::with_runner(move |session, line| {
+            let _ = started_tx.send(line);
+            if line == 100 {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            }
+            let _ = done_tx.send((session.to_owned(), line));
+        });
+
+        worker.send("s1".to_owned(), 100);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(1)), Ok(100));
+
+        // While `100` is still running, send three rapid updates: only the
+        // latest (`400`) should execute once `100` finishes.
+        worker.send("s1".to_owned(), 200);
+        worker.send("s1".to_owned(), 300);
+        worker.send("s1".to_owned(), 400);
+        let _ = release_tx.send(());
+
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(("s1".to_owned(), 100))
+        );
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(("s1".to_owned(), 400))
+        );
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+    }
 }

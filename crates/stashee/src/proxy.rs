@@ -11,11 +11,13 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitStatus;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use stashee_core::osc52::{self, Event};
 use stashee_core::prompt;
+
+use crate::paths;
 
 /// Sustained output thresholds for "finished printing" detection:
 /// a pane must produce at least this many bytes over at least this
@@ -28,14 +30,6 @@ const IDLE_SETTLE: Duration = Duration::from_secs(3);
 /// faster without waiting for a 2 s sustained burst.
 const PROMPT_SETTLE: Duration = Duration::from_millis(1500);
 const TAIL_CAP: usize = 512;
-
-enum WatchSignal {
-    Input,
-    Output(Vec<u8>),
-    ExplicitAlert,
-}
-
-use crate::paths;
 
 pub const FLAG: &str = "--osc52-proxy";
 
@@ -84,14 +78,11 @@ pub fn run(cmd: &[OsString]) -> i32 {
     let raw_mode = stashee_pty::enter_raw_mode();
 
     let pane_id = std::env::var("STASHEE_PANE_ID").unwrap_or_default();
-    let (watch_tx, watch_rx) = mpsc::channel::<WatchSignal>();
-    if !pane_id.is_empty() {
-        spawn_idle_watcher(pane_id.clone(), watch_rx);
-    }
+    let watcher = (!pane_id.is_empty()).then(|| Arc::new(IdleWatcher::spawn(pane_id.clone())));
 
     // Keys: pane → child. Exits with the process; a stuck read here
     // holds nothing the child's exit does not release.
-    let input_tx = watch_tx.clone();
+    let input_watcher = watcher.clone();
     std::thread::spawn(move || {
         let mut keys = File::from(keys_fd);
         let mut stdin = io::stdin().lock();
@@ -100,7 +91,9 @@ pub fn run(cmd: &[OsString]) -> i32 {
             match stdin.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let _ = input_tx.send(WatchSignal::Input);
+                    if let Some(watcher) = &input_watcher {
+                        watcher.on_input();
+                    }
                     if keys.write_all(&buf[..n]).is_err() {
                         break;
                     }
@@ -161,18 +154,16 @@ pub fn run(cmd: &[OsString]) -> i32 {
                 {
                     break;
                 }
-                let slice = &buf[..n];
-                let tail_chunk = if slice.len() > TAIL_CAP {
-                    slice[slice.len() - TAIL_CAP..].to_vec()
-                } else {
-                    slice.to_vec()
-                };
-                let _ = watch_tx.send(WatchSignal::Output(tail_chunk));
+                if let Some(watcher) = &watcher {
+                    watcher.on_output(&buf[..n]);
+                }
                 for event in scanner.feed_events(&buf[..n]) {
                     match event {
                         Event::Copy(text) => copy_to_clipboard(text),
                         Event::Notify { title, body } if !pane_id.is_empty() => {
-                            let _ = watch_tx.send(WatchSignal::ExplicitAlert);
+                            if let Some(watcher) = &watcher {
+                                watcher.on_explicit_alert();
+                            }
                             send_alert(pane_id.clone(), "notify", title.unwrap_or_default(), body);
                         }
                         Event::Bell if !pane_id.is_empty() => {
@@ -181,7 +172,9 @@ pub fn run(cmd: &[OsString]) -> i32 {
                                 .is_none_or(|prev| now.duration_since(prev) >= bell_cooldown)
                             {
                                 last_bell = Some(now);
-                                let _ = watch_tx.send(WatchSignal::ExplicitAlert);
+                                if let Some(watcher) = &watcher {
+                                    watcher.on_explicit_alert();
+                                }
                                 send_alert(pane_id.clone(), "bell", String::new(), String::new());
                             }
                         }
@@ -214,90 +207,244 @@ fn copy_to_clipboard(text: Vec<u8>) {
     });
 }
 
+#[derive(Clone, Copy)]
+struct WatchConfig {
+    min_burst_duration: Duration,
+    min_burst_bytes: usize,
+    input_grace: Duration,
+    prompt_settle: Duration,
+    idle_settle: Duration,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            min_burst_duration: MIN_BURST_DURATION,
+            min_burst_bytes: MIN_BURST_BYTES,
+            input_grace: INPUT_GRACE,
+            prompt_settle: PROMPT_SETTLE,
+            idle_settle: IDLE_SETTLE,
+        }
+    }
+}
+
+struct WatchState {
+    closed: bool,
+    last_input: Option<Instant>,
+    burst_start: Option<Instant>,
+    burst_bytes: usize,
+    last_output: Option<Instant>,
+    /// Bounded latest-tail ring (capped at `TAIL_CAP`), updated in place
+    /// on the relay hot path with zero heap allocations.
+    tail: Vec<u8>,
+    prompt_checked: bool,
+    explicit_sent: bool,
+}
+
+impl WatchState {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            last_input: None,
+            burst_start: None,
+            burst_bytes: 0,
+            last_output: None,
+            tail: Vec::with_capacity(TAIL_CAP),
+            prompt_checked: false,
+            explicit_sent: false,
+        }
+    }
+
+    fn reset_burst(&mut self) {
+        self.burst_start = None;
+        self.burst_bytes = 0;
+        self.last_output = None;
+        self.tail.clear();
+        self.prompt_checked = false;
+        self.explicit_sent = false;
+    }
+
+    fn push_tail(&mut self, slice: &[u8]) {
+        if slice.len() >= TAIL_CAP {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&slice[slice.len() - TAIL_CAP..]);
+        } else {
+            let total = self.tail.len() + slice.len();
+            if total > TAIL_CAP {
+                self.tail.drain(..total - TAIL_CAP);
+            }
+            self.tail.extend_from_slice(slice);
+        }
+    }
+}
+
 /// Event-driven watcher that detects both interactive prompts
 /// (`[y/N]`, `Password:`, agent tool approvals → 1.5 s settle) and
-/// sustained pane output settling into 3 s of silence. Sleeps with
-/// zero wakeups when the pane is idle.
-fn spawn_idle_watcher(pane_id: String, rx: mpsc::Receiver<WatchSignal>) {
-    std::thread::spawn(move || {
-        let mut last_input: Option<Instant> = None;
-        let mut burst_start: Option<Instant> = None;
-        let mut burst_bytes: usize = 0;
-        let mut tail: Vec<u8> = Vec::with_capacity(TAIL_CAP);
-        let mut armed_idle = false;
-        let mut armed_prompt = false;
-        let mut explicit_sent = false;
+/// sustained pane output settling into 3 s of silence.
+///
+/// The relay hot path only updates a bounded `TAIL_CAP` byte buffer in
+/// place (no per-chunk cloning or unbounded channel); `looks_like_prompt`
+/// is evaluated at most once after the output has been silent for
+/// `PROMPT_SETTLE`, and the watcher sleeps with zero wakeups while idle.
+struct IdleWatcher {
+    inner: Arc<(Mutex<WatchState>, Condvar)>,
+    config: WatchConfig,
+}
 
-        loop {
-            let timeout = if armed_prompt {
-                Some(PROMPT_SETTLE)
-            } else if armed_idle {
-                Some(IDLE_SETTLE)
-            } else {
-                None
-            };
+impl IdleWatcher {
+    fn spawn(pane_id: String) -> Self {
+        Self::spawn_with(WatchConfig::default(), move |kind| {
+            send_alert(pane_id.clone(), kind, String::new(), String::new());
+        })
+    }
 
-            let signal = match timeout {
-                Some(dur) => match rx.recv_timeout(dur) {
-                    Ok(sig) => sig,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if !explicit_sent {
-                            let kind = if armed_prompt { "prompt" } else { "idle" };
-                            send_alert(pane_id.clone(), kind, String::new(), String::new());
-                        }
-                        burst_start = None;
-                        burst_bytes = 0;
-                        tail.clear();
-                        armed_idle = false;
-                        armed_prompt = false;
-                        explicit_sent = false;
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                },
-                None => match rx.recv() {
-                    Ok(sig) => sig,
-                    Err(_) => break,
-                },
-            };
-
-            let now = Instant::now();
-            match signal {
-                WatchSignal::Input => {
-                    last_input = Some(now);
-                    burst_start = None;
-                    burst_bytes = 0;
-                    tail.clear();
-                    armed_idle = false;
-                    armed_prompt = false;
-                    explicit_sent = false;
+    fn spawn_with<F>(config: WatchConfig, on_alert: F) -> Self
+    where
+        F: Fn(&'static str) + Send + 'static,
+    {
+        let inner = Arc::new((Mutex::new(WatchState::new()), Condvar::new()));
+        let worker_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_inner;
+            loop {
+                let Ok(mut state) = lock.lock() else {
+                    break;
+                };
+                while !state.closed && state.last_output.is_none() {
+                    state = match cvar.wait(state) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
                 }
-                WatchSignal::ExplicitAlert => {
-                    explicit_sent = true;
+                if state.closed {
+                    break;
                 }
-                WatchSignal::Output(chunk) => {
-                    // Ignore echo/redraws immediately following user typing.
-                    if last_input.is_some_and(|t| now.duration_since(t) < INPUT_GRACE) {
-                        continue;
-                    }
-                    let start = *burst_start.get_or_insert(now);
-                    burst_bytes = burst_bytes.saturating_add(chunk.len());
-                    tail.extend_from_slice(&chunk);
-                    if tail.len() > TAIL_CAP {
-                        let excess = tail.len() - TAIL_CAP;
-                        tail.drain(..excess);
-                    }
-                    armed_prompt = prompt::looks_like_prompt(&tail);
-                    if !armed_idle
-                        && burst_bytes >= MIN_BURST_BYTES
-                        && now.duration_since(start) >= MIN_BURST_DURATION
+                let Some(last_out) = state.last_output else {
+                    continue;
+                };
+                let now = Instant::now();
+                let elapsed = now.saturating_duration_since(last_out);
+
+                if !state.prompt_checked {
+                    if let Some(remaining) = config.prompt_settle.checked_sub(elapsed)
+                        && !remaining.is_zero()
                     {
-                        armed_idle = true;
+                        if cvar.wait_timeout(state, remaining).is_err() {
+                            break;
+                        }
+                        continue;
                     }
+                    state.prompt_checked = true;
+                    if state.explicit_sent {
+                        continue;
+                    }
+                    // Snapshot once after 1.5 s of silence so the lock is not
+                    // held during ANSI stripping / prompt matching.
+                    let snapshot = state.tail.clone();
+                    drop(state);
+
+                    if prompt::looks_like_prompt(&snapshot) {
+                        let Ok(mut state) = lock.lock() else {
+                            break;
+                        };
+                        if !state.closed
+                            && state.last_output == Some(last_out)
+                            && !state.explicit_sent
+                        {
+                            state.reset_burst();
+                            drop(state);
+                            on_alert("prompt");
+                        }
+                    }
+                    continue;
+                }
+
+                let qualified_idle = state.burst_bytes >= config.min_burst_bytes
+                    && state.burst_start.is_some_and(|start| {
+                        last_out.saturating_duration_since(start) >= config.min_burst_duration
+                    });
+                if !qualified_idle {
+                    state.reset_burst();
+                    continue;
+                }
+
+                if let Some(remaining) = config.idle_settle.checked_sub(elapsed)
+                    && !remaining.is_zero()
+                {
+                    if cvar.wait_timeout(state, remaining).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                let should_send = !state.explicit_sent;
+                state.reset_burst();
+                drop(state);
+                if should_send {
+                    on_alert("idle");
                 }
             }
+        });
+        Self { inner, config }
+    }
+
+    fn on_input(&self) {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        let was_active = state.last_output.is_some();
+        state.last_input = Some(Instant::now());
+        state.reset_burst();
+        if was_active {
+            cvar.notify_one();
         }
-    });
+    }
+
+    fn on_output(&self, slice: &[u8]) {
+        if slice.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        // Ignore echo/redraws immediately following user typing.
+        if state
+            .last_input
+            .is_some_and(|t| now.saturating_duration_since(t) < self.config.input_grace)
+        {
+            return;
+        }
+        let was_silent = state.last_output.is_none();
+        state.burst_start.get_or_insert(now);
+        state.burst_bytes = state.burst_bytes.saturating_add(slice.len());
+        state.last_output = Some(now);
+        state.prompt_checked = false;
+        state.push_tail(slice);
+        if was_silent {
+            cvar.notify_one();
+        }
+    }
+
+    fn on_explicit_alert(&self) {
+        let (lock, _) = &*self.inner;
+        if let Ok(mut state) = lock.lock() {
+            state.explicit_sent = true;
+        }
+    }
+}
+
+impl Drop for IdleWatcher {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            cvar.notify_one();
+        }
+    }
 }
 
 /// Forward a notification, bell, or idle-settled alert to the app's
@@ -318,4 +465,56 @@ fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_buffer_stays_bounded_at_tail_cap() {
+        let mut state = WatchState::new();
+        state.push_tail(&vec![b'a'; 300]);
+        state.push_tail(&vec![b'b'; 300]);
+        assert_eq!(state.tail.len(), TAIL_CAP);
+        assert!(state.tail.starts_with(b"aa"));
+        assert!(state.tail.ends_with(b"bb"));
+
+        let huge = [vec![b'x'; 2000], b"Is this ok [y/N]: ".to_vec()].concat();
+        state.push_tail(&huge);
+        assert_eq!(state.tail.len(), TAIL_CAP);
+        assert!(state.tail.ends_with(b"Is this ok [y/N]: "));
+    }
+
+    #[test]
+    fn prompt_evaluates_once_after_silence_and_suppresses_when_overwritten() {
+        let (tx, rx) = mpsc::channel();
+        let cfg = WatchConfig {
+            min_burst_duration: Duration::from_millis(20),
+            min_burst_bytes: 16,
+            input_grace: Duration::from_millis(5),
+            prompt_settle: Duration::from_millis(40),
+            idle_settle: Duration::from_millis(90),
+        };
+        let watcher = IdleWatcher::spawn_with(cfg, move |kind| {
+            let _ = tx.send(kind);
+        });
+
+        // A prompt chunk immediately followed by normal output should not fire
+        // a prompt alert once output settles on non-prompt text.
+        watcher.on_output(b"Proceed? [y/N] ");
+        std::thread::sleep(Duration::from_millis(25));
+        watcher.on_output(b"\nstep 1\nstep 2\nstep 3\nCompiling crate...\nFinished build\n");
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok("idle"));
+
+        // A settled prompt fires promptly after `prompt_settle`.
+        watcher.on_output(b"Is this ok [y/N]: ");
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)), Ok("prompt"));
+
+        // User input cancels any pending prompt alert.
+        watcher.on_output(b"Password: ");
+        std::thread::sleep(Duration::from_millis(10));
+        watcher.on_input();
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+    }
 }
