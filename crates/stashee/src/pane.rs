@@ -717,12 +717,19 @@ fn wrapped_url_at(terminal: &vte4::Terminal, x: f64, y: f64) -> Option<String> {
 
     let start_row = (abs_row - 3).max(top_row);
     let end_row = (abs_row + 3).min(top_row + rows - 1);
-    let (Some(text), _) =
-        terminal.text_range_format(vte4::Format::Text, start_row, 0, end_row, cols - 1)
-    else {
-        return None;
-    };
-    let lines: Vec<&str> = text.as_str().split('\n').collect();
+    // Query each screen row individually: a multi-row `text_range_format`
+    // omits newlines across VTE soft-wraps, which shifts row indices and
+    // causes `clicked_idx` to drift off the clicked line.
+    let row_strings: Vec<String> = (start_row..=end_row)
+        .map(|row| {
+            terminal
+                .text_range_format(vte4::Format::Text, row, 0, row, cols - 1)
+                .0
+                .map(|text| text.trim_end_matches(['\n', '\r']).to_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let lines: Vec<&str> = row_strings.iter().map(String::as_str).collect();
     let clicked_idx = usize::try_from(abs_row - start_row).ok()?;
     let term_cols = usize::try_from(cols).ok()?;
     stashee_core::url::extract_wrapped_url_at(&lines, clicked_idx, col, term_cols)
