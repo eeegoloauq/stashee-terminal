@@ -12,7 +12,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/eeegoloauq/stashee-terminal"
 license=('MIT')
 depends=('gtk4' 'libadwaita' 'vte4' 'tmux')
-makedepends=('cargo')
+makedepends=('cargo' 'glib2-devel')
 optdepends=('pipewire: microphone capture for voice input')
 # makepkg's C/C++ LTO flags break ring's native assembly when a user
 # selects lld (the default on some Arch derivatives such as Omarchy).

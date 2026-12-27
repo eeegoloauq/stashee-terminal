@@ -47,7 +47,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install build dependencies
-        run: pacman -Syu --noconfirm gcc pkgconf rust gtk4 libadwaita vte4 nodejs git fakeroot
+        run: pacman -Syu --noconfirm gcc pkgconf rust gtk4 libadwaita vte4 glib2-devel nodejs git fakeroot
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
