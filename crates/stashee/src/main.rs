@@ -81,6 +81,7 @@ fn main() -> glib::ExitCode {
         // The glass tokens and the terminal palette are dark-only: under
         // a light system scheme libadwaita would draw dark text on them.
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        load_icons();
         load_css();
         clipboard::serve();
         notify::serve();
@@ -175,6 +176,23 @@ fn parse_notify_args(args: &[String]) -> Cli {
     Cli::Notify {
         title,
         body: body_parts.join(" "),
+    }
+}
+
+fn load_icons() {
+    let bytes = glib::Bytes::from_static(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/stashee.gresource"
+    )));
+    match gio::Resource::from_data(&bytes) {
+        Ok(resource) => gio::resources_register(&resource),
+        Err(err) => {
+            tracing::error!("failed to load bundled icon resource: {err}");
+            return;
+        }
+    }
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::IconTheme::for_display(&display).add_resource_path("/dev/stashee/Terminal/icons");
     }
 }
 

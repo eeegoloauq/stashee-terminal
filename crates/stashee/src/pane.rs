@@ -340,14 +340,14 @@ pub fn build(
     // Hover-revealed OSD pill in the top-right corner: drag handle,
     // zoom toggle (when the workflow has multiple panes), and close.
     // Floats above the terminal with zero layout impact.
-    let handle = gtk::Image::from_icon_name("list-drag-handle-symbolic");
+    let handle = gtk::Image::from_icon_name("stashee-drag-symbolic");
     handle.add_css_class("pane-control-handle");
     handle.set_tooltip_text(Some(
         "Move pane: drop on a pane to swap, on a workflow to transfer",
     ));
     handle.set_cursor_from_name(Some("grab"));
 
-    let voice_button = gtk::Button::from_icon_name("audio-input-microphone-symbolic");
+    let voice_button = gtk::Button::from_icon_name("stashee-mic-symbolic");
     voice_button.add_css_class("flat");
     voice_button.add_css_class("pane-control-btn");
     voice_button.set_focusable(false);
@@ -359,7 +359,7 @@ pub fn build(
         voice_button.connect_clicked(move |_| on_voice(&id));
     }
 
-    let mute_button = gtk::Button::from_icon_name("notifications-symbolic");
+    let mute_button = gtk::Button::from_icon_name("stashee-bell-symbolic");
     mute_button.add_css_class("flat");
     mute_button.add_css_class("pane-control-btn");
     mute_button.set_focusable(false);
@@ -370,7 +370,7 @@ pub fn build(
         mute_button.connect_clicked(move |_| on_mute(&id));
     }
 
-    let zoom_button = gtk::Button::from_icon_name("view-fullscreen-symbolic");
+    let zoom_button = gtk::Button::from_icon_name("stashee-zoom-in-symbolic");
     zoom_button.add_css_class("flat");
     zoom_button.add_css_class("pane-control-btn");
     zoom_button.set_focusable(false);
@@ -382,7 +382,7 @@ pub fn build(
         zoom_button.connect_clicked(move |_| on_zoom(&id));
     }
 
-    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+    let close_button = gtk::Button::from_icon_name("stashee-close-symbolic");
     close_button.add_css_class("flat");
     close_button.add_css_class("pane-control-btn");
     close_button.set_focusable(false);

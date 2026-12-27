@@ -32,3 +32,28 @@ fn newest_metainfo_release_matches_cargo() {
         .and_then(|rest| rest.split('"').next());
     assert_eq!(newest, Some(VERSION));
 }
+
+#[test]
+fn bundled_icons_exist_and_are_registered() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let gresource =
+        std::fs::read_to_string(manifest_dir.join("data/resources.gresource.xml")).unwrap();
+    let icons_dir = manifest_dir.join("data/icons");
+
+    let mut checked = 0;
+    for line in gresource.lines() {
+        let Some(rest) = line.split(">scalable/actions/").nth(1) else {
+            continue;
+        };
+        let Some(file) = rest.split("</file>").next() else {
+            continue;
+        };
+        let path = icons_dir.join("scalable/actions").join(file);
+        assert!(path.is_file(), "missing bundled icon: {}", path.display());
+        checked += 1;
+    }
+    assert!(
+        checked >= 17,
+        "expected at least 17 bundled icons, found {checked}"
+    );
+}

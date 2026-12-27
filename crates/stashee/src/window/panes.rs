@@ -327,7 +327,7 @@ fn host_row(
     label.set_hexpand(true);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
-    let remove = gtk::Button::from_icon_name("user-trash-symbolic");
+    let remove = gtk::Button::from_icon_name("stashee-delete-symbolic");
     remove.add_css_class("flat");
     remove.set_tooltip_text(Some("Remove"));
     remove.set_valign(gtk::Align::Center);

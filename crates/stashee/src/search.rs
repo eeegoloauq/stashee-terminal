@@ -29,7 +29,7 @@ impl SearchBar {
         let entry = gtk::Entry::builder()
             .placeholder_text("Find…")
             .width_chars(20)
-            .primary_icon_name("system-search-symbolic")
+            .primary_icon_name("stashee-search-symbolic")
             .build();
         entry.add_css_class("search-entry");
 
@@ -38,17 +38,17 @@ impl SearchBar {
         case_btn.add_css_class("pane-control-btn");
         case_btn.set_tooltip_text(Some("Match case"));
 
-        let prev_btn = gtk::Button::from_icon_name("go-up-symbolic");
+        let prev_btn = gtk::Button::from_icon_name("stashee-up-symbolic");
         prev_btn.add_css_class("flat");
         prev_btn.add_css_class("pane-control-btn");
         prev_btn.set_tooltip_text(Some("Previous match (Enter)"));
 
-        let next_btn = gtk::Button::from_icon_name("go-down-symbolic");
+        let next_btn = gtk::Button::from_icon_name("stashee-down-symbolic");
         next_btn.add_css_class("flat");
         next_btn.add_css_class("pane-control-btn");
         next_btn.set_tooltip_text(Some("Next match (Shift+Enter)"));
 
-        let close_btn = gtk::Button::from_icon_name("window-close-symbolic");
+        let close_btn = gtk::Button::from_icon_name("stashee-close-symbolic");
         close_btn.add_css_class("flat");
         close_btn.add_css_class("pane-control-btn");
         close_btn.set_tooltip_text(Some("Close (Esc)"));

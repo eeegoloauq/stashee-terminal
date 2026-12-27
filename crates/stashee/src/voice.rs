@@ -328,9 +328,12 @@ fn tick(ctx: &Rc<Ctx>, epoch: u64) -> glib::ControlFlow {
     }
 }
 
-/// Type the transcript into the pane it was dictated into — our own
+/// Paste the transcript into the pane it was dictated into — our own
 /// terminal, so it goes straight down the pty, no Wayland input
-/// injection. No trailing newline: the user reviews, then hits Enter.
+/// injection. `paste_text` wraps the payload in bracketed paste when
+/// the shell/TUI supports it, so it lands atomically in one frame
+/// instead of being processed as per-keystroke input. No trailing
+/// newline: the user reviews, then hits Enter.
 #[cfg(feature = "stt")]
 fn deliver(ctx: &Rc<Ctx>, session: &Session, text: &str) {
     let text = text.trim();
@@ -342,7 +345,7 @@ fn deliver(ctx: &Rc<Ctx>, session: &Session, text: &str) {
         toast(ctx, "The pane closed — transcript discarded");
         return;
     };
-    terminal.feed_child(text.as_bytes());
+    terminal.paste_text(text);
 }
 
 #[cfg(feature = "stt")]

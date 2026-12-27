@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/dev/stashee/Terminal/icons">
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-add-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-bell-off-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-bell-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-close-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-delete-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-down-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-drag-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-error-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-menu-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-mic-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-new-pane-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-open-external-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-search-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-terminal-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-up-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-zoom-in-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">scalable/actions/stashee-zoom-out-symbolic.svg</file>
+  </gresource>
+</gresources>

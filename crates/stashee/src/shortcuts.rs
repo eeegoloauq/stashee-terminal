@@ -170,7 +170,9 @@ pub(crate) fn show(ctx: &Rc<Ctx>) {
         .subtitle("[keys] section — saving applies to the running app")
         .activatable(true)
         .build();
-    edit.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
+    edit.add_suffix(&gtk::Image::from_icon_name(
+        "stashee-open-external-symbolic",
+    ));
     let window = ctx.window.clone();
     edit.connect_activated(move |_| {
         let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(paths::config_file())));

@@ -236,7 +236,7 @@ fn build(app: &adw::Application) -> Result<adw::ApplicationWindow> {
     new_menu.append(Some("New Local Pane"), Some("win.new-local-pane"));
     new_menu.append_item(&ssh_item);
     let new_button = adw::SplitButton::builder()
-        .icon_name("tab-new-symbolic")
+        .icon_name("stashee-new-pane-symbolic")
         .tooltip_text("New pane (Ctrl+T)")
         .dropdown_tooltip("New SSH pane")
         .menu_model(&new_menu)
@@ -252,7 +252,7 @@ fn build(app: &adw::Application) -> Result<adw::ApplicationWindow> {
     app_menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     app_menu.append(Some("About Stashee"), Some("win.about"));
     let menu_button = gtk::MenuButton::builder()
-        .icon_name("open-menu-symbolic")
+        .icon_name("stashee-menu-symbolic")
         .menu_model(&app_menu)
         .primary(true)
         .tooltip_text("Main Menu")
@@ -417,7 +417,7 @@ fn probe_ssh_transports(ctx: &Rc<Ctx>) {
 
 fn fallback(app: &adw::Application, message: &str) -> adw::ApplicationWindow {
     let page = adw::StatusPage::builder()
-        .icon_name("dialog-error-symbolic")
+        .icon_name("stashee-error-symbolic")
         .title("Stashee could not start")
         .description(message)
         .build();
@@ -531,7 +531,7 @@ fn build_view(ctx: &Rc<Ctx>, workflow: &Workflow, live: &[String]) {
     open.set_halign(gtk::Align::Center);
     open.set_action_name(Some("win.new-pane"));
     let empty = adw::StatusPage::builder()
-        .icon_name("utilities-terminal-symbolic")
+        .icon_name("stashee-terminal-symbolic")
         .title("Stashed and empty")
         .description("Press Ctrl+T to open a terminal")
         .child(&open)
@@ -682,10 +682,10 @@ fn refresh_view(ctx: &Rc<Ctx>, index: usize) {
     for (button, show, is_zoomed) in zoom_updates {
         button.set_visible(show);
         if is_zoomed {
-            button.set_icon_name("view-restore-symbolic");
+            button.set_icon_name("stashee-zoom-out-symbolic");
             button.set_tooltip_text(Some("Restore layout (Ctrl+Shift+Z)"));
         } else {
-            button.set_icon_name("view-fullscreen-symbolic");
+            button.set_icon_name("stashee-zoom-in-symbolic");
             button.set_tooltip_text(Some("Zoom pane (Ctrl+Shift+Z)"));
         }
     }
@@ -776,11 +776,11 @@ fn toggle_pane_mute(ctx: &Rc<Ctx>, pane_id: &str) {
         .map(|pane| pane.mute_button.clone());
     if let Some(button) = button {
         if muted {
-            button.set_icon_name("notifications-disabled-symbolic");
+            button.set_icon_name("stashee-bell-off-symbolic");
             button.add_css_class("pane-control-muted");
             button.set_tooltip_text(Some("Unmute notifications for this pane"));
         } else {
-            button.set_icon_name("notifications-symbolic");
+            button.set_icon_name("stashee-bell-symbolic");
             button.remove_css_class("pane-control-muted");
             button.set_tooltip_text(Some("Mute notifications for this pane"));
         }

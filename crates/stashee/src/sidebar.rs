@@ -52,7 +52,7 @@ impl Sidebar {
         let add = gtk::Button::new();
         add.set_child(Some(
             &adw::ButtonContent::builder()
-                .icon_name("list-add-symbolic")
+                .icon_name("stashee-add-symbolic")
                 .label("New workflow")
                 .build(),
         ));
