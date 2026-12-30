@@ -1,8 +1,9 @@
-//! The Parakeet model on disk: a pinned manifest (names, sizes,
-//! sha256), and a downloader that fetches it once — with the user's
-//! consent, never from a package. Downloads run through a `curl`
-//! subprocess (same thin-client pattern as capture); progress is the
-//! byte count on disk, so the UI just polls [`downloaded_bytes`].
+//! The TinyASR model pack on disk: a pinned manifest (names, sizes,
+//! sha256), and a downloader that fetches and unpacks it once — with
+//! the user's consent, never from a package. Downloads run through a
+//! `curl` subprocess and unpack through `gzip` (same thin-client
+//! pattern as capture); progress is the byte count on disk, so the UI
+//! just polls [`downloaded_bytes`].
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -11,70 +12,84 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 
 /// Directory name under the frontend's models dir.
-pub const DIR_NAME: &str = "parakeet-tdt-0.6b-v3-int8";
+pub const DIR_NAME: &str = "tinyasr-en-ru-uk";
 
-const BASE_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main";
+pub const ASR_FILE: &str = "en-ru-uk.tzf";
+pub const VAD_FILE: &str = "silero_vad.onnx";
+pub const LID_FILE: &str = "tinylid.bin";
+
+const BASE_URL: &str = "https://github.com/dkaraush/tinyasr/raw/c2e03f2/models";
 
 pub struct ModelFile {
+    /// Uncompressed filename stored on disk.
     pub name: &'static str,
-    pub size: u64,
+    /// Compressed filename fetched from [`BASE_URL`].
+    pub remote: &'static str,
+    /// Compressed download size in bytes (also the progress denominator).
+    pub download_size: u64,
+    /// Expected uncompressed size on disk in bytes.
+    pub disk_size: u64,
+    /// SHA-256 of the compressed download.
     sha256: &'static str,
 }
 
-/// Pinned to the upstream revision current as of 2026-07-20; hashes
-/// are Hugging Face's own LFS checksums (vocab.txt hashed by hand —
-/// it is not an LFS file).
+/// Pinned to upstream `dkaraush/tinyasr` commit `c2e03f2` (Apache-2.0).
 pub const FILES: &[ModelFile] = &[
     ModelFile {
-        name: "encoder-model.int8.onnx",
-        size: 652_183_999,
-        sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+        name: ASR_FILE,
+        remote: "en-ru-uk.tzf.gz",
+        download_size: 33_400_935,
+        disk_size: 38_257_705,
+        sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
     },
     ModelFile {
-        name: "decoder_joint-model.int8.onnx",
-        size: 18_202_004,
-        sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+        name: VAD_FILE,
+        remote: "silero_vad.onnx.gz",
+        download_size: 1_936_861,
+        disk_size: 2_204_103,
+        sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
     },
     ModelFile {
-        name: "nemo128.onnx",
-        size: 139_764,
-        sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
-    },
-    ModelFile {
-        name: "vocab.txt",
-        size: 93_939,
-        sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+        name: LID_FILE,
+        remote: "tinylid.bin.gz",
+        download_size: 3_878_012,
+        disk_size: 4_443_098,
+        sha256: "3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79",
     },
 ];
 
 #[must_use]
 pub fn total_bytes() -> u64 {
-    FILES.iter().map(|file| file.size).sum()
+    FILES.iter().map(|file| file.download_size).sum()
 }
 
-/// Every file present at its exact manifest size.
+/// Every file present at its exact uncompressed manifest size.
 #[must_use]
 pub fn is_complete(dir: &Path) -> bool {
     FILES.iter().all(|file| {
         dir.join(file.name)
             .metadata()
-            .is_ok_and(|meta| meta.len() == file.size)
+            .is_ok_and(|meta| meta.len() == file.disk_size)
     })
 }
 
-/// Bytes on disk so far, finished files and the in-flight `.part`
-/// alike — the UI's progress numerator.
+/// Bytes downloaded so far, finished files and the in-flight
+/// `.gz.part` alike — the UI's progress numerator.
 #[must_use]
 pub fn downloaded_bytes(dir: &Path) -> u64 {
     FILES
         .iter()
         .map(|file| {
-            let done = dir.join(file.name).metadata().map_or(0, |meta| meta.len());
-            let part = dir
-                .join(format!("{}.part", file.name))
+            if dir
+                .join(file.name)
                 .metadata()
-                .map_or(0, |meta| meta.len());
-            done.max(part)
+                .is_ok_and(|meta| meta.len() == file.disk_size)
+            {
+                return file.download_size;
+            }
+            dir.join(format!("{}.gz.part", file.name))
+                .metadata()
+                .map_or(0, |meta| meta.len().min(file.download_size))
         })
         .sum()
 }
@@ -152,18 +167,27 @@ impl Drop for Download {
 fn run(dir: &Path, current: &Mutex<Option<Child>>, cancelled: &Mutex<bool>) -> Result<()> {
     for file in FILES {
         let dest = dir.join(file.name);
-        if dest.metadata().is_ok_and(|meta| meta.len() == file.size) {
+        if dest
+            .metadata()
+            .is_ok_and(|meta| meta.len() == file.disk_size)
+        {
             continue; // resumed download: this one already landed
         }
-        let part = dir.join(format!("{}.part", file.name));
-        fetch(&format!("{BASE_URL}/{}", file.name), &part, current)?;
+        let part = dir.join(format!("{}.gz.part", file.name));
+        fetch(&format!("{BASE_URL}/{}", file.remote), &part, current)?;
         if cancelled.lock().is_ok_and(|flag| *flag) {
             let _ = std::fs::remove_file(&part);
             bail!("cancelled");
         }
         verify(&part, file)?;
-        std::fs::rename(&part, &dest)
+        let unpacked = dir.join(format!("{}.unpacked.part", file.name));
+        if let Err(err) = unpack(&part, &unpacked, file) {
+            let _ = std::fs::remove_file(&unpacked);
+            return Err(err);
+        }
+        std::fs::rename(&unpacked, &dest)
             .with_context(|| format!("moving {} into place", file.name))?;
+        let _ = std::fs::remove_file(&part);
         tracing::info!("voice model: downloaded {}", file.name);
     }
     Ok(())
@@ -227,10 +251,14 @@ fn fetch(url: &str, part: &Path, current: &Mutex<Option<Child>>) -> Result<()> {
 fn verify(path: &Path, file: &ModelFile) -> Result<()> {
     let size = path
         .metadata()
-        .with_context(|| format!("checking {}", file.name))?
+        .with_context(|| format!("checking {}", file.remote))?
         .len();
-    if size != file.size {
-        bail!("{}: got {size} bytes, expected {}", file.name, file.size);
+    if size != file.download_size {
+        bail!(
+            "{}: got {size} bytes, expected {}",
+            file.remote,
+            file.download_size
+        );
     }
     let output = Command::new("sha256sum")
         .arg(path)
@@ -238,12 +266,41 @@ fn verify(path: &Path, file: &ModelFile) -> Result<()> {
         .output()
         .context("running sha256sum")?;
     if !output.status.success() {
-        bail!("sha256sum failed for {}", file.name);
+        bail!("sha256sum failed for {}", file.remote);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let digest = stdout.split_whitespace().next().unwrap_or_default();
     if digest != file.sha256 {
-        bail!("{}: checksum mismatch — refusing the file", file.name);
+        bail!("{}: checksum mismatch — refusing the file", file.remote);
+    }
+    Ok(())
+}
+
+fn unpack(archive: &Path, dest: &Path, file: &ModelFile) -> Result<()> {
+    let out =
+        std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let output = Command::new("gzip")
+        .args(["-dc"])
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::piped())
+        .output()
+        .context("running gzip")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("gzip failed for {}: {}", file.remote, stderr.trim());
+    }
+    let size = dest
+        .metadata()
+        .with_context(|| format!("checking {}", file.name))?
+        .len();
+    if size != file.disk_size {
+        bail!(
+            "{}: unpacked {size} bytes, expected {}",
+            file.name,
+            file.disk_size
+        );
     }
     Ok(())
 }

@@ -98,6 +98,10 @@ impl Default for Behavior {
 #[serde(default)]
 pub struct Voice {
     pub enabled: bool,
+    /// Recognition language: `"auto"` detects spoken language among the
+    /// model's languages (en, ru, uk) via `tinylid`; or pin a specific
+    /// code (`"en"`, `"ru"`, `"uk"`).
+    pub language: String,
     /// Minutes without dictation before the loaded speech model is
     /// dropped to give its RAM back; `0` keeps it loaded for the
     /// app's life. The default is long enough that a work session
@@ -109,6 +113,7 @@ impl Default for Voice {
     fn default() -> Self {
         Self {
             enabled: false,
+            language: "auto".to_owned(),
             unload_after_minutes: 60,
         }
     }
@@ -215,12 +220,17 @@ impl Config {
 ## Voice input, an experimental preview of the v2 feature: the voice
 ## key starts recording into the focused pane, pressing it again
 ## stops, Esc cancels. Capture runs through PipeWire (`pw-record`);
-## recognition is local (NVIDIA Parakeet — first use offers the
-## one-time model download).
+## recognition is local (TinyASR — first use offers the one-time
+## ~39 MB model download).
 # enabled = false
 
+## Recognition language: \"auto\" detects the spoken language among
+## the model's languages (en, ru, uk) per utterance, or set a fixed
+## code (\"en\", \"ru\", \"uk\").
+# language = \"auto\"
+
 ## Minutes without dictation before the speech model is dropped to
-## give its ~1 GB of RAM back. Reloading takes a few seconds and
+## give its ~120 MB of RAM back. Reloading takes a moment and
 ## overlaps with the next recording. 0 keeps the model in memory for
 ## the app's life.
 # unload_after_minutes = 60
@@ -374,10 +384,16 @@ mod tests {
     fn voice_options_load_over_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        fs::write(&path, "[voice]\nenabled = true\nunload_after_minutes = 0\n").unwrap();
+        fs::write(
+            &path,
+            "[voice]\nenabled = true\nlanguage = \"ru\"\nunload_after_minutes = 0\n",
+        )
+        .unwrap();
         let config = Config::load(&path).unwrap();
         assert!(config.voice.enabled);
+        assert_eq!(config.voice.language, "ru");
         assert_eq!(config.voice.unload_after_minutes, 0);
+        assert_eq!(Voice::default().language, "auto");
         assert_eq!(Voice::default().unload_after_minutes, 60);
     }
 

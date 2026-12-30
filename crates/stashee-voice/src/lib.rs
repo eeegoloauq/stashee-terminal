@@ -13,9 +13,9 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail};
 
 #[cfg(feature = "stt")]
-pub mod model;
+pub mod engine;
 #[cfg(feature = "stt")]
-pub mod parakeet;
+pub mod model;
 #[cfg(feature = "stt")]
 pub mod stt;
 

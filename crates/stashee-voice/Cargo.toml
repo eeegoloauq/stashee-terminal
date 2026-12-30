@@ -1,6 +1,6 @@
 [package]
 name = "stashee-voice"
-description = "Voice input for stashee-terminal: microphone capture via a pw-record subprocess and a minimal Parakeet ONNX speech-to-text engine."
+description = "Voice input for stashee-terminal: microphone capture via a pw-record subprocess and a local TinyASR speech-to-text engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,22 +10,16 @@ rust-version.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 stashee-pty = { path = "../stashee-pty" }
-# Pinned exact: 2.0 release candidates change API between rcs. Slim
-# feature set — no ndarray (we index tensors by hand), rustls instead
-# of native-tls so builds need no OpenSSL headers.
-ort = { version = "=2.0.0-rc.13", optional = true, default-features = false, features = [
-    "std",
-    "download-binaries",
-    "tls-rustls",
-    "copy-dylibs",
-] }
+# Vendored Apache-2.0 source from dkaraush/tinyasr@c2e03f2 (crates.io
+# 0.1.0 is still GPL-3.0-or-later, and the git repo carries ~2 GB of
+# committed model files). Pure Rust, zero transitive dependencies.
+tinyasr = { path = "../../vendor/tinyasr", optional = true }
 
-# `stt` is on by default; network-restricted package builds can drop it
-# (ort downloads an onnxruntime binary at build time) and still get the
-# recording UI.
+# `stt` is on by default; builds can still drop it with
+# `--no-default-features` to keep only the recording UI.
 [features]
 default = ["stt"]
-stt = ["dep:ort"]
+stt = ["dep:tinyasr"]
 
 # Dev harness: model download + transcription from the CLI.
 [[example]]

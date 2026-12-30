@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 
 use crate::Recording;
-use crate::parakeet::ParakeetEngine;
+use crate::engine::TinyAsrEngine;
 
 enum Msg {
     /// Recording just started: get the model loading now.
@@ -21,6 +21,8 @@ enum Msg {
     /// The idle-unload timeout changed (live config reload); `None`
     /// keeps the model loaded for the app's life.
     SetIdleUnload(Option<Duration>),
+    /// The configured language changed (live config reload).
+    SetLanguage(String),
     Job(Job),
 }
 
@@ -40,9 +42,9 @@ impl Transcriber {
     /// its RAM (`None` = for the app's life) — policy belongs to the
     /// caller's config, this crate just obeys it.
     #[must_use]
-    pub fn spawn(model_dir: PathBuf, idle_unload: Option<Duration>) -> Self {
+    pub fn spawn(model_dir: PathBuf, idle_unload: Option<Duration>, language: String) -> Self {
         let (msgs, inbox) = channel::<Msg>();
-        std::thread::spawn(move || worker(&model_dir, &inbox, idle_unload));
+        std::thread::spawn(move || worker(&model_dir, &inbox, idle_unload, language));
         let this = Self { msgs };
         this.warm();
         this
@@ -52,6 +54,12 @@ impl Transcriber {
     /// the live config-reload path.
     pub fn set_idle_unload(&self, idle_unload: Option<Duration>) {
         let _ = self.msgs.send(Msg::SetIdleUnload(idle_unload));
+    }
+
+    /// Apply a changed language (`"auto"` or a language code) to the
+    /// running worker — the live config-reload path.
+    pub fn set_language(&self, language: String) {
+        let _ = self.msgs.send(Msg::SetLanguage(language));
     }
 
     /// Nudge the worker to (re)load the model — called when recording
@@ -80,8 +88,13 @@ impl Transcriber {
     }
 }
 
-fn worker(model_dir: &Path, inbox: &Receiver<Msg>, mut idle_unload: Option<Duration>) {
-    let mut engine: Option<ParakeetEngine> = None;
+fn worker(
+    model_dir: &Path,
+    inbox: &Receiver<Msg>,
+    mut idle_unload: Option<Duration>,
+    mut language: String,
+) {
+    let mut engine: Option<TinyAsrEngine> = None;
     loop {
         let msg = match idle_unload {
             Some(timeout) => match inbox.recv_timeout(timeout) {
@@ -90,7 +103,7 @@ fn worker(model_dir: &Path, inbox: &Receiver<Msg>, mut idle_unload: Option<Durat
                     if engine.take().is_some() {
                         // Freed buffers land in malloc arenas, which
                         // keep the pages resident; without the trim
-                        // the model's ~1 GB never actually leaves the
+                        // the model's RAM never actually leaves the
                         // process.
                         stashee_pty::trim_malloc();
                         tracing::info!("voice model unloaded after {timeout:?} idle");
@@ -112,11 +125,17 @@ fn worker(model_dir: &Path, inbox: &Receiver<Msg>, mut idle_unload: Option<Durat
             // so e.g. a repaired model directory heals without a
             // restart.
             Msg::Warm => {
-                let _ = ensure_loaded(&mut engine, model_dir);
+                let _ = ensure_loaded(&mut engine, model_dir, &language);
             }
             Msg::SetIdleUnload(timeout) => idle_unload = timeout,
+            Msg::SetLanguage(next) => {
+                language = next.clone();
+                if let Some(loaded) = engine.as_mut() {
+                    loaded.set_language(next);
+                }
+            }
             Msg::Job(job) => {
-                let result = ensure_loaded(&mut engine, model_dir).and_then(|engine| {
+                let result = ensure_loaded(&mut engine, model_dir, &language).and_then(|engine| {
                     let started = std::time::Instant::now();
                     let result = engine.transcribe(&job.recording.samples_f32());
                     tracing::info!(
@@ -133,12 +152,13 @@ fn worker(model_dir: &Path, inbox: &Receiver<Msg>, mut idle_unload: Option<Durat
 }
 
 fn ensure_loaded<'a>(
-    engine: &'a mut Option<ParakeetEngine>,
+    engine: &'a mut Option<TinyAsrEngine>,
     model_dir: &Path,
-) -> Result<&'a mut ParakeetEngine> {
+    language: &str,
+) -> Result<&'a mut TinyAsrEngine> {
     if engine.is_none() {
         let started = std::time::Instant::now();
-        match ParakeetEngine::load(model_dir)
+        match TinyAsrEngine::load(model_dir, language)
             .with_context(|| format!("loading the voice model from {}", model_dir.display()))
         {
             Ok(loaded) => {

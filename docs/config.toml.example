@@ -55,12 +55,17 @@
 ## Voice input, an experimental preview of the v2 feature: the voice
 ## key starts recording into the focused pane, pressing it again
 ## stops, Esc cancels. Capture runs through PipeWire (`pw-record`);
-## recognition is local (NVIDIA Parakeet — first use offers the
-## one-time model download).
+## recognition is local (TinyASR — first use offers the one-time
+## ~39 MB model download).
 # enabled = false
 
+## Recognition language: "auto" detects the spoken language among
+## the model's languages (en, ru, uk) per utterance, or set a fixed
+## code ("en", "ru", "uk").
+# language = "auto"
+
 ## Minutes without dictation before the speech model is dropped to
-## give its ~1 GB of RAM back. Reloading takes a few seconds and
+## give its ~120 MB of RAM back. Reloading takes a moment and
 ## overlaps with the next recording. 0 keeps the model in memory for
 ## the app's life.
 # unload_after_minutes = 60

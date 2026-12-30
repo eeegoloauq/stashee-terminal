@@ -366,23 +366,29 @@ fn idle_unload(ctx: &Rc<Ctx>) -> Option<Duration> {
 #[cfg(feature = "stt")]
 fn ensure_transcriber(ctx: &Rc<Ctx>) {
     let timeout = idle_unload(ctx);
+    let language = ctx.config.borrow().voice.language.clone();
     let mut ctl = ctx.voice.borrow_mut();
     match &ctl.transcriber {
         Some(transcriber) => transcriber.warm(),
         None => {
-            ctl.transcriber = Some(stashee_voice::stt::Transcriber::spawn(model_dir(), timeout));
+            ctl.transcriber = Some(stashee_voice::stt::Transcriber::spawn(
+                model_dir(),
+                timeout,
+                language,
+            ));
         }
     }
 }
 
 /// Live config reload with a changed `[voice]` section: hand the new
-/// unload timeout to a running worker. Before the first recording (or
-/// without `stt`) there is nothing to update — the next spawn reads
-/// the config itself.
+/// unload timeout and language to a running worker. Before the first
+/// recording (or without `stt`) there is nothing to update — the next
+/// spawn reads the config itself.
 pub(crate) fn apply_config(ctx: &Rc<Ctx>) {
     #[cfg(feature = "stt")]
     if let Some(transcriber) = &ctx.voice.borrow().transcriber {
         transcriber.set_idle_unload(idle_unload(ctx));
+        transcriber.set_language(ctx.config.borrow().voice.language.clone());
     }
 }
 
@@ -410,7 +416,7 @@ fn report_download(ctx: &Rc<Ctx>) -> bool {
     }
 }
 
-/// First use: ask before pulling half a gigabyte, per SPEC ("explicit
+/// First use: ask before pulling the model, per SPEC ("explicit
 /// consent; nothing in packages").
 #[cfg(feature = "stt")]
 fn offer_download(ctx: &Rc<Ctx>) {
@@ -418,8 +424,9 @@ fn offer_download(ctx: &Rc<Ctx>) {
     let dialog = libadwaita::AlertDialog::builder()
         .heading("Download the voice model?")
         .body(format!(
-            "Dictation runs locally with NVIDIA's Parakeet model \
-             ({} MB, 25 languages).\nOne-time download from huggingface.co into\n{}",
+            "Dictation runs locally with TinyASR \
+             ({} MB — English, Russian, Ukrainian with auto-detection).\n\
+             One-time download from github.com into\n{}",
             total_bytes() / 1_000_000,
             model_dir().display(),
         ))

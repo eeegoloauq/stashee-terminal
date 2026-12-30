@@ -6,6 +6,7 @@ members = [
     "crates/stashee-voice",
     "crates/stashee",
 ]
+exclude = ["vendor/tinyasr"]
 
 [workspace.package]
 version = "0.2.2"

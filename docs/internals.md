@@ -38,9 +38,8 @@ crates/
   stashee-pty/      openpty, controlling tty, raw mode, SIGWINCH, malloc_trim
   stashee-voice/    dictation, no GTK
     lib.rs          pw-record capture, levels, the Backend trait
-    parakeet.rs     Parakeet-TDT over ort; greedy decode ported from
-                    transcribe-rs (MIT), mel features come from nemo128.onnx
-    model.rs        pinned model manifest (size + sha256), consented download
+    engine.rs       TinyASR (INT4 Zipformer + Silero VAD + tinylid auto-LID)
+    model.rs        pinned model manifest (size + sha256), consented download + gzip unpack
     stt.rs          worker thread; unloads the model after idle minutes
   stashee/          the GTK4 app
     main.rs         CLI dispatch, Application setup, CSS, dark scheme
@@ -179,7 +178,7 @@ Every crate needs a reason.
 | `fastrand` | core | pane ids |
 | `anyhow`, `tracing` | all | errors and logs |
 | `libc` | pty | pty syscalls, `malloc_trim` |
-| `ort` | voice | ONNX Runtime; pinned exact (2.0 release candidate), behind the default `stt` feature |
+| `tinyasr` | voice | pure-Rust INT4 Zipformer ASR + Silero VAD + `tinylid`, vendored in `vendor/tinyasr` (Apache-2.0, zero deps, avoids ~2 GB git clone until crates.io updates), behind the default `stt` feature |
 
 Audio capture (`pw-record`) and the model download (`curl`) are subprocesses,
 the same thin-client pattern as tmux and ssh.
@@ -207,9 +206,9 @@ the same thin-client pattern as tmux and ssh.
 
 ## Build and packaging
 
-- The `stt` feature makes `ort` download onnxruntime at build time, so package
-  builds need network (COPR: enable network) or `--no-default-features`.
-  Speech models are never packaged.
+- The `stt` feature is pure Rust (`tinyasr`, no build-time binary downloads);
+  `--no-default-features` still drops it if needed. Speech models are never
+  packaged.
 - The binary is self-contained (`style.css` and `tmux.conf` are embedded).
   Installed files: binary, desktop entry, icons, AppStream metainfo, license.
   Metainfo screenshots point at `docs/shots/` on the last tag where the images

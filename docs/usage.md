@@ -37,8 +37,9 @@ A coding agent per project in one stashed workflow. Closing the window leaves bo
 Local dictation, off by default: set `[voice] enabled = true` in the
 config, press `Ctrl+Shift+Space`, speak, press it again. The
 transcript is typed into the focused pane and is not sent automatically. Recognition runs locally
-on the CPU with NVIDIA's Parakeet model (25 languages). The model is a one-time download of about
-670 MB, after a confirmation dialog.
+on the CPU with TinyASR (English, Russian, Ukrainian with automatic language detection, or pin
+`[voice] language`). The model is a one-time download of about
+39 MB, after a confirmation dialog.
 
 <img src="shots/voice.png" alt="Dictating into a pane: the recording pill and the transcribed text" width="60%">
 

@@ -23,8 +23,7 @@ libadwaita = { version = "0.9", features = ["v1_5"] }
 vte4 = { version = "0.10", features = ["v0_72"] }
 
 # Dropping `stt` (--no-default-features) builds the recording UI
-# without the ONNX stack — for build hosts that cannot let ort fetch
-# an onnxruntime binary.
+# without the TinyASR speech recognition crate.
 [features]
 default = ["stt"]
 stt = ["stashee-voice/stt"]

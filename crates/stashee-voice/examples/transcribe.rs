@@ -1,15 +1,18 @@
 //! Dev harness: download the model if needed, then transcribe raw
 //! 16 kHz mono s16le audio from a file.
 //!
-//! cargo run -p stashee-voice --example transcribe -- <model-dir> <audio.raw>
+//! cargo run -p stashee-voice --example transcribe -- <model-dir> <audio.raw> [lang]
 
 use std::path::PathBuf;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(model_dir), Some(audio)) = (args.next(), args.next()) else {
-        anyhow::bail!("usage: transcribe <model-dir> <audio.raw>");
+        anyhow::bail!("usage: transcribe <model-dir> <audio.raw> [lang]");
     };
+    let language = args
+        .next()
+        .unwrap_or_else(|| stashee_voice::engine::AUTO_LANGUAGE.to_owned());
     let model_dir = PathBuf::from(model_dir);
 
     if !stashee_voice::model::is_complete(&model_dir) {
@@ -47,7 +50,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("audio: {:.1}s", samples.len() as f32 / 16_000.0);
 
     let started = std::time::Instant::now();
-    let mut engine = stashee_voice::parakeet::ParakeetEngine::load(&model_dir)?;
+    let mut engine = stashee_voice::engine::TinyAsrEngine::load(&model_dir, language)?;
     eprintln!("model loaded in {:?}", started.elapsed());
 
     let started = std::time::Instant::now();
