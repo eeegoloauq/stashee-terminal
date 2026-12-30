@@ -15,7 +15,7 @@ FROM fedora:latest
 # fedora-cisco-openh264 is a mirror-of-one and is down often enough to fail a
 # build that has nothing to do with it.
 RUN dnf install -y --setopt=install_weak_deps=False --disablerepo=fedora-cisco-openh264 \
-      nodejs git gcc gcc-c++ rust cargo rustfmt clippy \
+      nodejs git gcc rust cargo rustfmt clippy \
       gtk4-devel libadwaita-devel vte291-gtk4-devel tmux \
       desktop-file-utils appstream \
       /usr/bin/xvfb-run /usr/bin/xauth /usr/bin/dbus-run-session \

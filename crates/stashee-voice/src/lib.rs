@@ -65,6 +65,8 @@ impl Recording {
 struct Shared {
     /// One RMS level (0..=1) per chunk, drained by the UI's waveform.
     levels: Mutex<Vec<f32>>,
+    /// Incremental samples drained by live streaming STT on each UI tick.
+    stream: Mutex<Vec<i16>>,
     samples: Mutex<Vec<i16>>,
 }
 
@@ -109,6 +111,7 @@ impl Recorder {
         };
         let shared = Arc::new(Shared {
             levels: Mutex::new(Vec::new()),
+            stream: Mutex::new(Vec::new()),
             samples: Mutex::new(Vec::new()),
         });
         let reader = {
@@ -137,6 +140,20 @@ impl Recorder {
             .lock()
             .map(|mut levels| std::mem::take(&mut *levels))
             .unwrap_or_default()
+    }
+
+    /// 16 kHz mono f32 samples captured since the last call, for live
+    /// streaming speech recognition.
+    pub fn drain_samples_f32(&self) -> Vec<f32> {
+        let raw = self
+            .shared
+            .stream
+            .lock()
+            .map(|mut stream| std::mem::take(&mut *stream))
+            .unwrap_or_default();
+        raw.into_iter()
+            .map(|sample| f32::from(sample) / f32::from(i16::MAX))
+            .collect()
     }
 
     /// A capture that died under us — no microphone, PipeWire stopped,
@@ -205,6 +222,11 @@ fn read_loop(mut stdout: ChildStdout, shared: &Shared) {
         let chunk = samples_from_le_bytes(&buf[..n]);
         if let Ok(mut levels) = shared.levels.lock() {
             levels.push(level(&chunk));
+        }
+        if let Ok(mut stream) = shared.stream.lock()
+            && stream.len() < MAX_SAMPLES
+        {
+            stream.extend_from_slice(&chunk);
         }
         if let Ok(mut samples) = shared.samples.lock()
             && samples.len() < MAX_SAMPLES

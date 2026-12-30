@@ -58,6 +58,8 @@ enum Phase {
     Recording {
         recorder: Recorder,
         started: Instant,
+        #[cfg(feature = "stt")]
+        stream: Option<stashee_voice::stt::LiveStream>,
     },
     #[cfg(feature = "stt")]
     Transcribing {
@@ -69,7 +71,9 @@ struct Session {
     epoch: u64,
     phase: Phase,
     pill: gtk::Widget,
-    /// Shown while recording; swapped for `busy` during transcription.
+    /// Live streaming transcript preview shown above the waveform.
+    preview: gtk::Label,
+    /// Shown while recording; swapped for `busy` during finalization.
     live: gtk::Box,
     busy: gtk::Box,
     wave: gtk::DrawingArea,
@@ -154,13 +158,20 @@ fn start(ctx: &Rc<Ctx>) {
             return;
         }
     };
-    // Get the model loading while the user is still speaking — by the
-    // time they stop, the worker is usually warm.
+    // Get the model loading while the user is still speaking and open
+    // a live streaming session so recognized text appears in the pill.
     #[cfg(feature = "stt")]
-    ensure_transcriber(ctx);
+    let stream = {
+        ensure_transcriber(ctx);
+        ctx.voice
+            .borrow()
+            .transcriber
+            .as_ref()
+            .map(stashee_voice::stt::Transcriber::start_stream)
+    };
 
     let history = Rc::new(RefCell::new(VecDeque::from(vec![0.0; BARS])));
-    let (pill, live, busy, wave) = build_pill(&history);
+    let (pill, preview, live, busy, wave) = build_pill(&history);
     // Clicking the recording indicator stops it, like GNOME's own
     // screen-recording dot; Esc stays the cancel.
     let click = gtk::GestureClick::new();
@@ -180,8 +191,11 @@ fn start(ctx: &Rc<Ctx>) {
         phase: Phase::Recording {
             recorder,
             started: Instant::now(),
+            #[cfg(feature = "stt")]
+            stream,
         },
         pill,
+        preview,
         live,
         busy,
         wave,
@@ -205,24 +219,37 @@ fn stop(ctx: &Rc<Ctx>) {
         return;
     }
     #[allow(irrefutable_let_patterns)] // the only variant without stt
-    let Phase::Recording { recorder, .. } = session.phase else {
+    let Phase::Recording {
+        recorder,
+        #[cfg(feature = "stt")]
+        stream,
+        ..
+    } = session.phase
+    else {
         return;
     };
+    #[cfg(feature = "stt")]
+    let tail_samples = recorder.drain_samples_f32();
     let recording = recorder.finish();
 
     #[cfg(feature = "stt")]
     {
         if recording.duration_secs() < 0.3 {
+            drop(stream);
             remove_pill(&session.overlay, &session.pill);
             return; // a tap, not an utterance
         }
-        ensure_transcriber(ctx);
-        let reply = ctx
-            .voice
-            .borrow()
-            .transcriber
-            .as_ref()
-            .map(|transcriber| transcriber.submit(recording));
+        let reply = if let Some(stream) = stream {
+            stream.push(tail_samples);
+            Some(stream.finish())
+        } else {
+            ensure_transcriber(ctx);
+            ctx.voice
+                .borrow()
+                .transcriber
+                .as_ref()
+                .map(|transcriber| transcriber.submit(recording))
+        };
         let Some(reply) = reply else {
             remove_pill(&session.overlay, &session.pill);
             return;
@@ -271,12 +298,25 @@ fn tick(ctx: &Rc<Ctx>, epoch: u64) -> glib::ControlFlow {
             Outcome::Abort(None)
         } else {
             match &mut session.phase {
-                Phase::Recording { recorder, started } => {
+                Phase::Recording {
+                    recorder,
+                    started,
+                    #[cfg(feature = "stt")]
+                    stream,
+                } => {
                     if let Some(error) = recorder.failed() {
                         Outcome::Abort(Some(format!("Recording failed: {error}")))
                     } else if started.elapsed() >= AUTO_STOP {
                         Outcome::AutoStop
                     } else {
+                        #[cfg(feature = "stt")]
+                        if let Some(stream) = stream.as_ref() {
+                            stream.push(recorder.drain_samples_f32());
+                            if let Some(text) = stream.poll_preview() {
+                                session.preview.set_text(&text);
+                                session.preview.set_visible(!text.is_empty());
+                            }
+                        }
                         let levels = recorder.drain_levels();
                         let mut history = session.history.borrow_mut();
                         for level in levels {
@@ -487,12 +527,29 @@ fn begin_download(ctx: &Rc<Ctx>) {
     });
 }
 
-/// The pill: pulsing dot + waveform + hint while recording; spinner +
-/// label while transcribing. An OSD chip centered at the bottom of
-/// the pane, same glass family as the drag handle.
+/// The pill: live transcript preview (once words arrive) over a bottom
+/// bar of pulsing dot + waveform + hint while recording, or spinner +
+/// label while finalizing. An OSD chip centered at the bottom of the
+/// pane, same glass family as the drag handle.
 fn build_pill(
     history: &Rc<RefCell<VecDeque<f64>>>,
-) -> (gtk::Widget, gtk::Box, gtk::Box, gtk::DrawingArea) {
+) -> (
+    gtk::Widget,
+    gtk::Label,
+    gtk::Box,
+    gtk::Box,
+    gtk::DrawingArea,
+) {
+    let preview = gtk::Label::new(None);
+    preview.add_css_class("voice-preview");
+    preview.set_wrap(true);
+    preview.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    preview.set_max_width_chars(56);
+    preview.set_lines(3);
+    preview.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    preview.set_xalign(0.0);
+    preview.set_visible(false);
+
     let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     dot.add_css_class("voice-dot");
     dot.set_valign(gtk::Align::Center);
@@ -525,31 +582,36 @@ fn build_pill(
     hint.set_valign(gtk::Align::Center);
 
     let live = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    live.set_halign(gtk::Align::Center);
     live.append(&dot);
     live.append(&wave);
     live.append(&hint);
 
     let spinner = gtk::Spinner::new();
     spinner.set_spinning(true);
-    let label = gtk::Label::new(Some("Transcribing…"));
+    let label = gtk::Label::new(Some("Finishing…"));
     label.add_css_class("voice-hint");
     let busy = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    busy.set_halign(gtk::Align::Center);
     busy.append(&spinner);
     busy.append(&label);
     busy.set_visible(false);
 
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let pill = gtk::Box::new(gtk::Orientation::Vertical, 6);
     pill.add_css_class("voice-pill");
     pill.set_halign(gtk::Align::Center);
     pill.set_valign(gtk::Align::End);
     pill.set_margin_bottom(14);
+    pill.set_margin_start(16);
+    pill.set_margin_end(16);
     pill.set_cursor_from_name(Some("pointer"));
     pill.set_tooltip_text(Some(
         "Recording — click (or the voice key) stops, Esc cancels",
     ));
+    pill.append(&preview);
     pill.append(&live);
     pill.append(&busy);
-    (pill.upcast(), live, busy, wave)
+    (pill.upcast(), preview, live, busy, wave)
 }
 
 /// Bar height for a raw RMS level: square root stretches the quiet

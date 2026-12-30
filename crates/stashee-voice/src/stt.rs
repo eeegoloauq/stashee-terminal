@@ -12,8 +12,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::Recording;
-use crate::engine::TinyAsrEngine;
+use crate::engine::{TinyAsrEngine, TranscriptBuffer};
+use crate::{Recording, SAMPLE_RATE};
+
+/// In `"auto"` language mode, wait for this much audio (~1.2 s) before
+/// running `tinylid` and opening the live streaming session.
+const AUTO_LID_SAMPLES: usize = SAMPLE_RATE as usize * 12 / 10;
 
 enum Msg {
     /// Recording just started: get the model loading now.
@@ -23,12 +27,76 @@ enum Msg {
     SetIdleUnload(Option<Duration>),
     /// The configured language changed (live config reload).
     SetLanguage(String),
+    /// Begin a live streaming session; partial/committed previews are
+    /// sent on `updates`.
+    StartStream {
+        updates: Sender<String>,
+    },
+    /// Append 16 kHz mono f32 samples to the active live stream.
+    PushAudio(Vec<f32>),
+    /// Finalize the active live stream and return the full-context text.
+    FinishStream {
+        reply: Sender<Result<String>>,
+    },
+    /// Abort the active live stream and discard its state.
+    CancelStream,
     Job(Job),
 }
 
 struct Job {
     recording: Recording,
     reply: Sender<Result<String>>,
+}
+
+/// Handle to an active live streaming recognition session. Dropping it
+/// without calling [`finish`](Self::finish) cancels the stream on the
+/// worker thread.
+pub struct LiveStream {
+    msgs: Sender<Msg>,
+    updates: Receiver<String>,
+    finished: bool,
+}
+
+impl LiveStream {
+    /// Feed newly captured 16 kHz mono f32 audio into the live session.
+    pub fn push(&self, samples: Vec<f32>) {
+        if !samples.is_empty() {
+            let _ = self.msgs.send(Msg::PushAudio(samples));
+        }
+    }
+
+    /// Return the latest preview text emitted by the worker, if any.
+    #[must_use]
+    pub fn poll_preview(&self) -> Option<String> {
+        let mut latest = None;
+        while let Ok(text) = self.updates.try_recv() {
+            latest = Some(text);
+        }
+        latest
+    }
+
+    /// Stop streaming, run the final pass, and return a channel for the
+    /// final transcript.
+    #[must_use]
+    pub fn finish(mut self) -> Receiver<Result<String>> {
+        self.finished = true;
+        let (reply, result) = channel();
+        if let Err(err) = self.msgs.send(Msg::FinishStream { reply }) {
+            let Msg::FinishStream { reply } = err.0 else {
+                return result;
+            };
+            let _ = reply.send(Err(anyhow!("transcription worker is gone")));
+        }
+        result
+    }
+}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.msgs.send(Msg::CancelStream);
+        }
+    }
 }
 
 pub struct Transcriber {
@@ -67,6 +135,23 @@ impl Transcriber {
     /// user stops speaking.
     pub fn warm(&self) {
         let _ = self.msgs.send(Msg::Warm);
+    }
+
+    /// Start a live streaming session: push audio chunks with
+    /// [`LiveStream::push`], poll [`LiveStream::poll_preview`] for live
+    /// overlay text, and call [`LiveStream::finish`] when recording
+    /// stops.
+    #[must_use]
+    pub fn start_stream(&self) -> LiveStream {
+        let (updates_tx, updates_rx) = channel();
+        let _ = self.msgs.send(Msg::StartStream {
+            updates: updates_tx,
+        });
+        LiveStream {
+            msgs: self.msgs.clone(),
+            updates: updates_rx,
+            finished: false,
+        }
     }
 
     /// Queue a recording; the result arrives on the returned channel.
@@ -134,6 +219,20 @@ fn worker(
                     loaded.set_language(next);
                 }
             }
+            Msg::StartStream { updates } => {
+                run_stream(
+                    &mut engine,
+                    model_dir,
+                    inbox,
+                    updates,
+                    &mut idle_unload,
+                    &mut language,
+                );
+            }
+            Msg::PushAudio(_) | Msg::CancelStream => {}
+            Msg::FinishStream { reply } => {
+                let _ = reply.send(Ok(String::new()));
+            }
             Msg::Job(job) => {
                 let result = ensure_loaded(&mut engine, model_dir, &language).and_then(|engine| {
                     let started = std::time::Instant::now();
@@ -146,6 +245,141 @@ fn worker(
                     result
                 });
                 let _ = job.reply.send(result); // receiver may have cancelled
+            }
+        }
+    }
+}
+
+fn run_stream(
+    engine_slot: &mut Option<TinyAsrEngine>,
+    model_dir: &Path,
+    inbox: &Receiver<Msg>,
+    updates: Sender<String>,
+    idle_unload: &mut Option<Duration>,
+    language: &mut String,
+) {
+    let engine = match ensure_loaded(engine_slot, model_dir, language) {
+        Ok(engine) => engine,
+        Err(err) => {
+            // Drain until finish/cancel so the UI receives the load error.
+            while let Ok(msg) = inbox.recv() {
+                match msg {
+                    Msg::PushAudio(_) | Msg::Warm => {}
+                    Msg::SetIdleUnload(timeout) => *idle_unload = timeout,
+                    Msg::SetLanguage(next) => *language = next,
+                    Msg::FinishStream { reply } => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                    Msg::CancelStream | Msg::StartStream { .. } => return,
+                    Msg::Job(job) => {
+                        let _ = job.reply.send(Err(anyhow!("{err:#}")));
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+    };
+
+    let mut session = match engine.fixed_language() {
+        Some(lang) => match engine.start_session(lang) {
+            Ok(session) => Some(session),
+            Err(err) => {
+                tracing::warn!("voice live session failed to start: {err:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    let mut prebuf: Vec<f32> = Vec::new();
+    let mut buf = TranscriptBuffer::default();
+    let mut last_preview = String::new();
+    let mut total_samples: usize = 0;
+
+    let emit_preview = |buf: &TranscriptBuffer, last: &mut String| {
+        let next = buf.preview();
+        if next != *last {
+            *last = next.clone();
+            let _ = updates.send(next);
+        }
+    };
+
+    while let Ok(msg) = inbox.recv() {
+        match msg {
+            Msg::Warm => {}
+            Msg::SetIdleUnload(timeout) => *idle_unload = timeout,
+            Msg::SetLanguage(next) => {
+                *language = next;
+                // Takes effect on the next session; current session borrows engine.
+            }
+            Msg::PushAudio(samples) => {
+                total_samples += samples.len();
+                if let Some(active) = session.as_mut() {
+                    let events = active.push(&samples);
+                    buf.apply(&events);
+                    emit_preview(&buf, &mut last_preview);
+                } else {
+                    prebuf.extend_from_slice(&samples);
+                    if prebuf.len() >= AUTO_LID_SAMPLES {
+                        let lang = engine.resolve_language(&prebuf);
+                        match engine.start_session(&lang) {
+                            Ok(mut active) => {
+                                let events = active.push(&prebuf);
+                                prebuf.clear();
+                                buf.apply(&events);
+                                emit_preview(&buf, &mut last_preview);
+                                session = Some(active);
+                            }
+                            Err(err) => {
+                                tracing::warn!("voice live session failed: {err:#}");
+                            }
+                        }
+                    }
+                }
+            }
+            Msg::FinishStream { reply } => {
+                let started = std::time::Instant::now();
+                let result = (|| -> Result<String> {
+                    if session.is_none() && !prebuf.is_empty() {
+                        let lang = engine.resolve_language(&prebuf);
+                        let mut active = engine.start_session(&lang)?;
+                        let events = active.push(&prebuf);
+                        buf.apply(&events);
+                        session = Some(active);
+                    }
+                    if let Some(mut active) = session.take() {
+                        let events = active.finish();
+                        buf.apply(&events);
+                    }
+                    Ok(buf.finalize())
+                })();
+                tracing::info!(
+                    "finalized {:.1}s live audio in {:?}",
+                    total_samples as f32 / SAMPLE_RATE as f32,
+                    started.elapsed()
+                );
+                let _ = reply.send(result);
+                if let Some(loaded) = engine_slot.as_mut() {
+                    loaded.set_language(language.clone());
+                }
+                return;
+            }
+            Msg::CancelStream => {
+                drop(session);
+                if let Some(loaded) = engine_slot.as_mut() {
+                    loaded.set_language(language.clone());
+                }
+                return;
+            }
+            Msg::StartStream { .. } => {
+                drop(session);
+                return;
+            }
+            Msg::Job(job) => {
+                let _ = job
+                    .reply
+                    .send(Err(anyhow!("live voice stream already active")));
             }
         }
     }
