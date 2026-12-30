@@ -426,7 +426,7 @@ fn offer_download(ctx: &Rc<Ctx>) {
         .body(format!(
             "Dictation runs locally with TinyASR \
              ({} MB — English, Russian, Ukrainian with auto-detection).\n\
-             One-time download from github.com into\n{}",
+             One-time download from huggingface.co into\n{}",
             total_bytes() / 1_000_000,
             model_dir().display(),
         ))

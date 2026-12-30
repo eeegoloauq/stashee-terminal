@@ -18,7 +18,7 @@ pub const ASR_FILE: &str = "en-ru-uk.tzf";
 pub const VAD_FILE: &str = "silero_vad.onnx";
 pub const LID_FILE: &str = "tinylid.bin";
 
-const BASE_URL: &str = "https://github.com/dkaraush/tinyasr/raw/c2e03f2/models";
+const BASE_URL: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
 
 pub struct ModelFile {
     /// Uncompressed filename stored on disk.
@@ -33,7 +33,8 @@ pub struct ModelFile {
     sha256: &'static str,
 }
 
-/// Pinned to upstream `dkaraush/tinyasr` commit `c2e03f2` (Apache-2.0).
+/// Pinned to official `TelegramMessenger/TinyASR` (Apache-2.0); hashes
+/// are Hugging Face's LFS SHA-256 checksums.
 pub const FILES: &[ModelFile] = &[
     ModelFile {
         name: ASR_FILE,
@@ -52,9 +53,9 @@ pub const FILES: &[ModelFile] = &[
     ModelFile {
         name: LID_FILE,
         remote: "tinylid.bin.gz",
-        download_size: 3_878_012,
+        download_size: 3_877_996,
         disk_size: 4_443_098,
-        sha256: "3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79",
+        sha256: "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876",
     },
 ];
 
