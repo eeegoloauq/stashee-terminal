@@ -5,7 +5,7 @@
 %define debug_package %{nil}
 
 Name:           stashee
-Version:        0.2.3
+Version:        0.2.4
 Release:        1%{?dist}
 Summary:        Glass-styled tiling terminal workspace over tmux
 License:        MIT
