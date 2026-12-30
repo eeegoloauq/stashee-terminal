@@ -1,0 +1,40 @@
+# Manual RPM build for testing dev on Fedora.
+name: rpm
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rpm:
+    runs-on: docker
+    container:
+      image: local/stashee-ci:latest
+      volumes:
+        - ci-cargo:/cargo
+    env:
+      CARGO_HOME: /cargo/home
+      CARGO_TARGET_DIR: /cargo/target
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure rpmbuild
+        run: command -v rpmbuild >/dev/null || dnf install -y rpm-build
+      - name: Build (release)
+        run: cargo build --release --workspace
+      - name: Build RPM
+        run: |
+          ln -sfn /cargo/target target
+          ver="0.0.0~dev.${GITHUB_SHA::7}"
+          rpmbuild -bb packaging/stashee.spec \
+            --define "version $ver" \
+            --define "srcroot $PWD" \
+            --define "_rpmdir $PWD/dist"
+          ls -lh dist/x86_64/stashee-*.rpm
+      - uses: https://data.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: stashee-rpm
+          path: dist/x86_64/stashee-*.rpm
+          retention-days: 7
